@@ -7,12 +7,14 @@ using UnityEngine;
 
 [assembly: MelonInfo(typeof(TLDCoop.CoopMod), "TLD Shared World (Ortak Dunya)", TLDCoop.CoopMod.ModVersion, "Topraklik Game Dev Studio")]
 [assembly: MelonGame("Hinterland", "TheLongDark")]
+// The [HarmonyPatch] classes go in one by one through HookGuard (CoopMod.OnInitializeMelon), not all at once unchecked.
+[assembly: MelonLoader.HarmonyDontPatchAll]
 
 namespace TLDCoop
 {
-    public sealed class CoopMod : MelonMod
+    public sealed partial class CoopMod : MelonMod
     {
-        public const string ModVersion = "0.14.3";
+        public const string ModVersion = "0.15.0";
         internal static bool AllowVersionMismatch => Instance?._allowMismatch?.Value ?? false;
 
         internal static CoopMod Instance;
@@ -30,7 +32,9 @@ namespace TLDCoop
         internal FriendlyFire Fire2;
         internal MapShare Map;
         internal WorkTime Work;
-        private bool _saidWork;
+        internal CharBackup Backup;
+        internal HeldItems Held;
+        private bool _saidWork, _saidBackup, _saidHeld;
         private MelonPreferences_Entry<bool> _workTime;
         private MelonPreferences_Entry<string> _lang;
         internal VoiceChat Voice;
@@ -64,9 +68,37 @@ namespace TLDCoop
         private float _nextStateSend;
         private readonly bool[] _keyWasDown = new bool[256];
 
+        // ---------------- start-up diagnostics (0.15): skip modules listed in UserData/TLDCoop-skip.txt ----------------
+        private static readonly System.Collections.Generic.HashSet<string> _skipKeys = new(StringComparer.OrdinalIgnoreCase);
+        private static bool _skipRead;
+        /// <summary>True when the module key (wp1..wp18, playerwatch, carcass, wiring, or "all015") is listed in UserData/TLDCoop-skip.txt.</summary>
+        internal static bool Skip(string key)
+        {
+            if (!_skipRead)
+            {
+                _skipRead = true;
+                try
+                {
+                    var f = System.IO.Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory, "TLDCoop-skip.txt");
+                    if (System.IO.File.Exists(f))
+                        foreach (var w in System.IO.File.ReadAllText(f).Split(new[] { ',', ' ', '\n', '\r', '\t', ';' }, StringSplitOptions.RemoveEmptyEntries)) _skipKeys.Add(w.Trim());
+                }
+                catch { }
+            }
+            bool skip = _skipKeys.Contains(key) || (_skipKeys.Contains("all015") && key != "harness");
+            if (skip) Log($"Start-up: module {key} skipped (TLDCoop-skip.txt)");
+            return skip;
+        }
+        private static int _bootFrames;
+        public override void OnLateInitializeMelon() { Log("Start-up: late init reached"); }
+        private static int _sceneLines;
+        public override void OnSceneWasLoaded(int buildIndex, string sceneName) { if (_sceneLines < 40) { _sceneLines++; Log($"Start-up: scene {buildIndex} '{sceneName}' loaded"); } }
+
         public override void OnInitializeMelon()
         {
             Instance = this;
+            // the mod's [HarmonyPatch] classes (MelonLoader used to place these itself, before this method, past the hook guard)
+            try { HookGuard.PatchAttributeClasses(HarmonyInstance, typeof(CoopMod).Assembly); } catch (Exception e) { Log("Attribute hooks: " + e.Message); }
             _cat = MelonPreferences.CreateCategory("TLDCoop", "TLD Ortak Dunya");
             _name = _cat.CreateEntry("OyuncuAdi", Environment.UserName, "Your name as your friends see it / Oyuncu adi");
             _joinAddress = _cat.CreateEntry("BaglanilacakAdres", "127.0.0.1", "Address to join (IP or host name) / Katilirken baglanilacak adres (IP veya alan adi)");
@@ -125,10 +157,12 @@ namespace TLDCoop
             ModKeys.Configure(_whistleKey.Value, _giveKey.Value, _talkKey.Value);
             Whistle = new WhistleSync(Net, () => _whistleSound.Value);
             Handover = new HandoverSync(Net, Players, () => Items.SharedWorld);
-            _friendlyFire = _cat.CreateEntry("DostAtesi", true, "Friendly fire: shooting your friend (rifle, revolver, flare gun, arrow) hurts them / Arkadasini vurursan (tufek, tabanca, isaret fisegi, ok) hasar alir");
+            _friendlyFire = _cat.CreateEntry("DostAtesi", true, "Friendly fire: shooting your friend (rifle, shotgun, revolver, flare gun, arrow) hurts them / Arkadasini vurursan (tufek, av tufegi, tabanca, isaret fisegi, ok) hasar alir");
             Map = new MapShare(Net, () => Items.SharedWorld);
-            _workTime = _cat.CreateEntry("IsSuresi", true, "Long jobs (harvesting, quartering, crafting, reading...) do not skip the shared clock: you stay at it until its time has passed (F8 carries on without waiting) / Uzun isler (et cikarma, parcalama, yapma, okuma...) ortak saati atlatmaz: is bitince suresi dolana kadar basinda kalirsin (F8 beklemeden devam)");
-            Work = new WorkTime(Net, () => _workTime.Value, () => Items.SharedWorld);
+            _workTime = _cat.CreateEntry("IsSuresi", true, "Jobs (harvesting, crafting, reading, breaking down, fishing...) run at the game's own speed; when one ends, everybody's clock moves on by its time together / Isler (et cikarma, yapma, okuma, parcalama, balik...) oyunun kendi hizinda biter; is bitince herkesin saati isin suresi kadar birlikte ileri gider");
+            Work = new WorkTime(Net, () => _workTime.Value, () => Items.SharedWorld, () => _name.Value);
+            Backup = new CharBackup(Net, () => Items.SharedWorld);
+            Held = new HeldItems(Net, Players, () => Items.SharedWorld);
             _voiceOn = _cat.CreateEntry("SesliKonusma", true, "Proximity voice chat (the microphone is on while the push-to-talk key is held) / Yakin mesafe sesli konusma (bas-konus tusu basili tutulunca mikrofon acilir)");
             _lang = _cat.CreateEntry("Dil", "auto", "Language of the mod: auto (Turkish if the game is in Turkish, English otherwise), tr or en / Modun dili: auto (oyun Turkce ise Turkce, degilse Ingilizce), tr ya da en");
             L.Setting = _lang.Value;
@@ -138,25 +172,74 @@ namespace TLDCoop
             Net.OnRemoteJoined += (id, name) => { Players.Add(id); World.ForceSendSoon(); };
             Net.OnRemoteLeft += id => Players.Remove(id);
 
+            if (!Skip("playerwatch")) try { PlayerWatch.Install(this); } catch (Exception e) { Log("Player watch: " + e.Message); }
+            // ---- 0.15 modules: each work package installs its module on ONE line under its own marker (keeps merges clean) ----
+            // [WP1 activity]
+            if (!Skip("wp1")) try { Activity.Install(this); } catch (Exception e) { Log("Activity: " + e.Message); }
+            // [WP2 effects]
+            if (!Skip("wp2")) try { EffectSync.Install(this); } catch (Exception e) { Log("Effects: " + e.Message); }
+            // [WP3 objects]
+            if (!Skip("wp3")) try { ObjectSync.Install(this); } catch (Exception e) { Log("Objects: " + e.Message); }
+            // [WP4 structures]
+            if (!Skip("wp4")) try { StructureSync.Install(this); } catch (Exception e) { Log("Structures: " + e.Message); }
+            // [WP5 cooking]
+            if (!Skip("wp5")) try { CookingSync.Install(this); } catch (Exception e) { Log("Cooking: " + e.Message); }
+            // [WP6 downed]
+            if (!Skip("wp6")) try { DownedFx.Install(this); } catch (Exception e) { Log("Downed effects: " + e.Message); }
+            // [WP7 menu]
+            if (!Skip("wp7")) try { InstallMenu(); } catch (Exception e) { Log("Menu and settings: " + e.Message); }
+            // [WP8 jobs]
+            if (!Skip("wp8")) try { JobSync.Install(this); } catch (Exception e) { Log("Jobs: " + e.Message); }
+            // [WP9 items]
+            if (!Skip("wp9")) try { ItemSync.Install(this); } catch (Exception e) { Log("Items: " + e.Message); }
+            if (!Skip("carcass")) try { ItemSync.InstallCarcassClaims(this); } catch (Exception e) { Log("Carcass claims: " + e.Message); }
+            // [WP10 animals]
+            if (!Skip("wp10")) try { AnimalSync.Install(this); } catch (Exception e) { Log("Animals 0.15: " + e.Message); }
+            // [WP11 presence]
+            if (!Skip("wp11")) try { Presence.Install(this); } catch (Exception e) { Log("Presence: " + e.Message); }
+            // [WP12 interact]
+            if (!Skip("wp12")) try { InteractSync.Install(this); } catch (Exception e) { Log("Interact: " + e.Message); }
+            // [WP13 global]
+            if (!Skip("wp13")) try { GlobalSync.Install(this); } catch (Exception e) { Log("Global sync: " + e.Message); }
+            // [WP14 vitals]
+            if (!Skip("wp14")) try { Vitals.Install(this); } catch (Exception e) { Log("Vitals and body: " + e.Message); }
+            // [WP15 session]
+            if (!Skip("wp15")) try { SessionGuard.Install(this); } catch (Exception e) { Log("Session guard: " + e.Message); }
+            // [WP16 audit]
+            if (!Skip("wp16")) try { Audit.Install(this); } catch (Exception e) { Log("Audit: " + e.Message); }
+            // [WP17 train]
+            if (!Skip("wp17")) try { TrainSync.Install(this); } catch (Exception e) { Log("Train and 2.60 content: " + e.Message); }
+            // [WP18 decor]
+            if (!Skip("wp18")) try { DecorSync.Install(this); } catch (Exception e) { Log("Decor: " + e.Message); }
+            // [integration] links between the packages (needs from their reports): after every module is in place
+            if (!Skip("wiring")) try { IntegrationWiring.Install(this); } catch (Exception e) { Log("Integration wiring: " + e.Message); }
+            // ---- end of 0.15 modules ----
+            Log("Hook guard: " + HookGuard.Summary());
+            try { TestHarness.AddState("hookguard", HookGuard.Summary); } catch { }
+
             CleanupOldCoopSlots();
             try { Harness = new TestHarness(this); } catch (Exception e) { Log("Test harness: " + e.Message); }
-            Log($"Loaded v{ModVersion}. Co-op is in the main menu and the Esc menu (CO-OP / ORTAK OYUN). Keys: F3 revive / give up (hold), F6 status, F8 get up / skip a long job's wait, F9 host, F10 join, F11 leave, {ModKeys.Talk.Name} talk, {ModKeys.Whistle.Name} whistle, {ModKeys.Give.Name} give. Feedback: {L.FeedbackMail}");
+            Log($"Loaded v{ModVersion}. Co-op is in the main menu and the Esc menu (CO-OP / ORTAK OYUN). Keys: F3 revive / give up (hold), F6 status, F8 get up early (shared sleep), F9 host, F10 join, F11 leave, {ModKeys.Talk.Name} talk, {ModKeys.Whistle.Name} whistle, {ModKeys.Give.Name} give. Feedback: {L.FeedbackMail}");
         }
 
         public override void OnApplicationQuit() { try { Voice?.Shutdown(); } catch { } try { PortOpener.Close(); } catch { } Net?.Stop(); }
 
         public override void OnUpdate()
         {
+            if (_bootFrames < 3) { _bootFrames++; Log($"Start-up: frame {_bootFrames}"); }
             // The game stops ticking when its window loses focus; a host must keep answering
             // its friends, so keep the player loop running in the background.
             if (!Application.runInBackground) Application.runInBackground = true;
-            HandleKeys();
-            MovieGuard.Update();
-            Harness?.Update(); // test mode only: commands from UserData/TLDCoop-cmd.txt
-            Net.Poll();
+            // (0.15 review) each built-in module in its own try: one that throws every frame would otherwise end this
+            // method there each frame - every module after it (and all the 0.15 ticks below) would stop, and MelonLoader
+            // would log the whole exception every frame. Said once per module; nothing changes while none throws.
+            try { HandleKeys(); } catch (Exception e) { UpdateFailed("Keys", e); }
+            try { MovieGuard.Update(); } catch (Exception e) { UpdateFailed("Movie guard", e); }
+            Harness?.Update(); // test mode only: commands from UserData/TLDCoop-cmd.txt (guarded inside)
+            try { Net.Poll(); } catch (Exception e) { UpdateFailed("Network poll", e); }
 
             string scene = CurrentScene();
-            Downed?.Update(); // before the state is sent: who went down or got up this frame goes out this frame
+            try { Downed?.Update(); } catch (Exception e) { UpdateFailed("Downed", e); } // before the state is sent: who went down or got up this frame goes out this frame
             if (Net.IsConnected && WorldSync.InGame())
             {
                 float now = Time.realtimeSinceStartup;
@@ -166,23 +249,69 @@ namespace TLDCoop
                     SendLocalState(scene);
                 }
             }
-            PauseSync.Update();
-            Sleep.Update(); // before the clock is sent: what is decided this frame goes out this frame
-            World.Update();
-            Transfer.Update();
-            Handoff.Update();
-            Items.Update();
-            Animals.Update();
-            Looks?.Update(); // before the figures are drawn: a look that arrived this frame is worn this frame
-            Players.Update(WorldSync.InGame() ? scene : null);
+            try { PauseSync.Update(); } catch (Exception e) { UpdateFailed("Pause", e); }
+            try { Sleep.Update(); } catch (Exception e) { UpdateFailed("Shared sleep", e); } // before the clock is sent: what is decided this frame goes out this frame
+            try { World.Update(); } catch (Exception e) { UpdateFailed("World clock and weather", e); }
+            try { Transfer.Update(); } catch (Exception e) { UpdateFailed("World transfer", e); }
+            try { Handoff.Update(); } catch (Exception e) { UpdateFailed("Region hand-over", e); }
+            try { Items.Update(); } catch (Exception e) { UpdateFailed("Items", e); }
+            try { Animals.Update(); } catch (Exception e) { UpdateFailed("Animals", e); }
+            try { Looks?.Update(); } catch (Exception e) { UpdateFailed("Looks", e); } // before the figures are drawn: a look that arrived this frame is worn this frame
+            try { Players.Update(WorldSync.InGame() ? scene : null); } catch (Exception e) { UpdateFailed("Figures", e); }
             try { Work.Update(); } catch (Exception e) { if (!_saidWork) { _saidWork = true; Log("Job time: " + e); } }
+            try { Backup.Update(); } catch (Exception e) { if (!_saidBackup) { _saidBackup = true; Log("Character backup: " + e); } }
+            try { Held.Update(WorldSync.InGame() ? scene : null); } catch (Exception e) { if (!_saidHeld) { _saidHeld = true; Log("Held items: " + e); } }
             try { CoopMenu.Update(); } catch { }
             try { ModKeys.Refresh(Time.realtimeSinceStartup); Whistle.Update(); Handover.Update(); Map.Update(); Voice.Update(TalkHeld()); ReportPort(); Hello(); }
             catch (Exception e) { if (!_saidSignals) { _saidSignals = true; Log("Whistle and hand-over: " + e.Message + " (said once)"); } }
+            RunTicks(WorldSync.InGame() ? scene : null);
         }
         private bool _saidSignals;
 
-        public override void OnLateUpdate() { Sleep?.LateUpdate(); Downed?.LateUpdate(); }
+        // (0.15 review) a built-in module's Update/LateUpdate threw: logged once per module, the others go on (see OnUpdate)
+        private readonly System.Collections.Generic.HashSet<string> _updateSaid = new();
+        private void UpdateFailed(string module, Exception e)
+        {
+            if (_updateSaid.Add(module)) Log($"{module}: {e} (said once; the other modules go on)");
+        }
+
+        public override void OnLateUpdate()
+        {
+            try { Sleep?.LateUpdate(); } catch (Exception e) { UpdateFailed("Shared sleep (late)", e); }
+            try { Downed?.LateUpdate(); } catch (Exception e) { UpdateFailed("Downed (late)", e); }
+            RunLateTicks();
+        }
+
+        // ---------------- modules that hook themselves in (0.15) ----------------
+        private static readonly System.Collections.Generic.List<(string Name, Action<string> Tick)> _ticks = new();
+        private static readonly System.Collections.Generic.List<(string Name, Action Tick)> _lateTicks = new();
+        private static readonly System.Collections.Generic.HashSet<string> _tickSaid = new();
+
+        /// <summary>
+        /// Run tick(scene) every frame, after the built-in modules. scene is the current scene while playing, null in
+        /// menus and on loading screens. An exception is logged once per module and never stops the other modules.
+        /// </summary>
+        internal static void AddTick(string name, Action<string> tick) { if (tick != null) _ticks.Add((name, tick)); }
+        /// <summary>Run tick() every frame in LateUpdate (after the game's own Update: the place to pose things the game moved).</summary>
+        internal static void AddLateTick(string name, Action tick) { if (tick != null) _lateTicks.Add((name, tick)); }
+
+        private static void RunTicks(string scene)
+        {
+            for (int i = 0; i < _ticks.Count; i++)
+            {
+                var (n, t) = _ticks[i];
+                try { t(scene); } catch (Exception e) { if (_tickSaid.Add(n)) Log($"{n}: {e} (said once)"); }
+            }
+        }
+
+        private static void RunLateTicks()
+        {
+            for (int i = 0; i < _lateTicks.Count; i++)
+            {
+                var (n, t) = _lateTicks[i];
+                try { t(); } catch (Exception e) { if (_tickSaid.Add(n + " (late)")) Log($"{n} (late): {e} (said once)"); }
+            }
+        }
 
         private Vector3 _lastSentPos; private float _lastSentYaw;
         private void SendLocalState(string scene)
@@ -213,11 +342,20 @@ namespace TLDCoop
                 if ((p - _lastSentPos).sqrMagnitude > 0.0004f || Mathf.Abs(Mathf.DeltaAngle(yaw, _lastSentYaw)) > 0.5f) PauseSync.Touch();
                 _lastSentPos = p; _lastSentYaw = yaw;
 
+                // what the player is doing (0.15, Activity.cs): harvesting, aiming, reading ... and what with
+                byte act = 0, actArg = 0;
+                try { Activity.ForSending(out act, out actArg); } catch { }
+
+                // the fields and their order: PlayerStateData (Network.cs), the one list the host's relay and the clients read too
+                var st = new PlayerStateData
+                {
+                    Scene = scene ?? "", X = p.x, Y = p.y, Z = p.z, Yaw = yaw, Crouch = crouch, Light = light, Away = PauseSync.LocalAway,
+                    Sleep = SleepSync.LocalSleep(),
+                    Downed = Downed != null ? Downed.LocalByte : (byte)0, DownedLeft = Downed != null ? Downed.LocalSecondsLeft : (ushort)0,
+                    Pitch = pitch, Activity = act, ActivityArg = actArg,
+                };
                 var w = Net.Begin(Msg.PlayerState);
-                w.Put(Net.LocalId); w.Put(scene ?? ""); w.Put(p.x); w.Put(p.y); w.Put(p.z); w.Put(yaw); w.Put(crouch); w.Put(light); w.Put(PauseSync.LocalAway);
-                w.Put(SleepSync.LocalSleep());
-                w.Put(Downed != null ? Downed.LocalByte : (byte)0); w.Put(Downed != null ? Downed.LocalSecondsLeft : (ushort)0);
-                w.Put(pitch); // new fields go at the end: an older reader simply stops before them
+                w.Put(Net.LocalId); st.Write(w);
                 Net.Send(w, DeliveryMethod.Sequenced);
             }
             catch (Exception e) { Log("State send failed: " + e.Message); _nextStateSend = Time.realtimeSinceStartup + 2f; }
@@ -396,6 +534,25 @@ namespace TLDCoop
                 { Hud(L.T("Bu ORTAK DUNYA kaydı: sunucu açmak için kendi kaydını yükle", "This is the ORTAK DUNYA (shared world) save: load your own save to host")); return; }
             }
             catch { }
+            // (0.15) a shared world is a survival world: story mode and challenges have their own rules, goals and saves
+            try
+            {
+                if (WorldSync.InGame())
+                {
+                    bool story = false, challenge = false;
+                    try { story = GameManager.IsStoryMode(); } catch { }
+                    try { var em = GameManager.GetExperienceModeManagerComponent(); challenge = em != null && em.IsChallengeActive(); } catch { }
+                    if (story || challenge)
+                    {
+                        Hud(L.T("Ortak dünya bir hayatta kalma dünyasıdır: hikâye modunda ya da bir meydan okumada sunucu açılamaz. Hayatta kalma kayıtlarından birini yükle.",
+                            "A shared world is a survival world: you cannot host from story mode or a challenge. Load one of your survival saves."));
+                        Log($"Hosting refused: {(story ? "story mode" : "a challenge")} is running");
+                        return;
+                    }
+                }
+            }
+            catch { }
+            if (Net.Mode == NetMode.Client) SessionGuard.BeforeDeliberateStop(); // 0.15: switching roles ends a session on purpose (goodbye first)
             Players.Clear();
             Net.StartHost(_port.Value, _maxPlayers.Value, _name.Value);
             Hud(Net.Status);
@@ -452,6 +609,7 @@ namespace TLDCoop
             int port = _port.Value;
             var colon = address.LastIndexOf(':');
             if (colon > 0 && int.TryParse(address.Substring(colon + 1), out var p)) { port = p; address = address.Substring(0, colon); }
+            if (Net.Mode == NetMode.Host) SessionGuard.BeforeDeliberateStop(); // 0.15: switching roles ends a session on purpose (friends are told)
             Players.Clear();
             Net.StartClient(address, port, _name.Value);
             Hud(Net.Status);
@@ -459,6 +617,7 @@ namespace TLDCoop
 
         internal void Disconnect()
         {
+            SessionGuard.BeforeDeliberateStop(); // 0.15: a client hands over its region and says goodbye, a host tells its friends
             PortOpener.Close();
             Net.Stop();
             Players.Clear();

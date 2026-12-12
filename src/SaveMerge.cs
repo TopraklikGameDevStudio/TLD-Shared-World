@@ -45,7 +45,17 @@ namespace TLDCoop
             "m_ChemicalPoisoningSerialized", "m_ScurvySerialized", "m_PlayerNutritionSerialized",
             "m_CheatDeathAfflictionSerialized", "m_DiminishedStateAfflictionSerialized", "m_SevereLacerationSerialized",
             "m_TempInventoryPlacementListSerialized", "m_HighResolutionTimerSerialized",
+            // (0.15) the player's too: statistics, achievement progress, notification flags, a major wrist sprain, a struggle
+            // under way, the photos taken, and the 2.60 boat stowage (a container: copied from the host it would exist twice)
+            "m_PanelStatsSerialized", "m_AchievementManagerSerialized", "m_NotificationFlagSerialized", "m_SprainedWristMajorSerialized",
+            "m_PlayerStruggleSerialized", "m_PhotoManagerSerialized", "m_IslandExchangeBoatSerialized",
         };
+
+        /// <summary>
+        /// (0.15) The game writes these only while they are not at their default (a struggle under way, a major sprain, a stowage
+        /// in use): missing from the player's own save means "none", so the host's value must not stay in the copy either.
+        /// </summary>
+        private static readonly HashSet<string> AbsentMeansNone = new() { "m_PlayerStruggleSerialized", "m_SprainedWristMajorSerialized", "m_IslandExchangeBoatSerialized" };
 
         private static readonly JsonSerializerOptions WriteOpts = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -56,13 +66,26 @@ namespace TLDCoop
             return Directory.Exists(survival) ? survival : baseDir;
         }
 
+        /// <summary>The file of this save slot, only where the game keeps its saves now (null if it is not written yet).
+        /// (0.14.4: it used to search all of Hinterland's folders and so could pick up a years-old save of the same
+        /// name from the old folder while a brand-new game had not been written yet.)</summary>
         public static string FindSlotFile(string slotName)
         {
+            if (string.IsNullOrEmpty(slotName)) return null;
             var p = Path.Combine(SaveDir(), slotName);
-            if (File.Exists(p)) return p;
-            var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Hinterland");
-            if (!Directory.Exists(root)) return null;
-            return Directory.EnumerateFiles(root, slotName, SearchOption.AllDirectories).FirstOrDefault();
+            return File.Exists(p) ? p : null;
+        }
+
+        /// <summary>Can this file be built into a co-op world (a current-format slot with a global section)?</summary>
+        public static string CheckSlotBytes(byte[] file)
+        {
+            try
+            {
+                var outer = ReadOuter(file);
+                if (ReadSection(outer, "global") == null) return "no global section";
+                return null;
+            }
+            catch (Exception e) { return e.Message; }
         }
 
         private static JsonNode Clone(JsonNode n) => n == null ? null : JsonNode.Parse(n.ToJsonString());
@@ -111,7 +134,7 @@ namespace TLDCoop
         }
 
         /// <summary>Host world + own survivor → bytes of the co-op slot file.</summary>
-        public static Result BuildCoopSlot(byte[] hostFile, string ownSlotPath, string slotName, uint gameId)
+        public static Result BuildCoopSlot(byte[] hostFile, string ownSlotPath, string slotName, uint gameId, JsonObject ownGlobalOverride = null, string overrideInfo = null)
         {
             var outer = ReadOuter(hostFile);
             var global = ReadSection(outer, "global") ?? throw new InvalidDataException("host save has no global section");
@@ -127,7 +150,16 @@ namespace TLDCoop
             catch (Exception e) { CoopMod.Log("Could not read host position: " + e.Message); }
 
             string source = null;
-            if (!string.IsNullOrEmpty(ownSlotPath) && File.Exists(ownSlotPath))
+            if (ownGlobalOverride != null)
+            {
+                // the character backup is newer than the save (the game was closed without saving): that one
+                int copied = 0;
+                foreach (var key in PlayerKeys)
+                    if (ownGlobalOverride.TryGetPropertyValue(key, out var v)) { global[key] = Clone(v); copied++; }
+                    else if (AbsentMeansNone.Contains(key)) global.Remove(key);
+                source = $"{overrideInfo ?? "character backup"} ({copied} alan)";
+            }
+            else if (!string.IsNullOrEmpty(ownSlotPath) && File.Exists(ownSlotPath))
             {
                 try
                 {
@@ -135,6 +167,7 @@ namespace TLDCoop
                     int copied = 0;
                     foreach (var key in PlayerKeys)
                         if (own != null && own.TryGetPropertyValue(key, out var v)) { global[key] = Clone(v); copied++; }
+                        else if (own != null && AbsentMeansNone.Contains(key)) global.Remove(key);
                     source = $"{Path.GetFileName(ownSlotPath)} ({copied} alan)";
                 }
                 catch (Exception e) { CoopMod.Log("Own character could not be read, using a copy of the host's: " + e.Message); }

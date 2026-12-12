@@ -46,6 +46,7 @@ namespace TLDCoop
             public int Packets;
         }
         private readonly Dictionary<byte, Stream> _streams = new();
+        internal bool Talking(byte id) => _streams.TryGetValue(id, out var s) && Time.realtimeSinceStartup - s.LastHeard < 0.6f; // [WP11 presence] is that friend being heard right now
 
         // ---- for the state dump and the harness ----
         internal int Sent, Received, Dropped;

@@ -31,7 +31,7 @@ namespace TLDCoop
         private readonly Func<bool> _shared, _pref;
 
         // blob kinds on the wire
-        private const byte KStored = 0, KLive = 1, KLeft = 2, KSaved = 3, KMade = 4, KLiveReply = 5;
+        internal const byte KStored = 0, KLive = 1, KLeft = 2, KSaved = 3, KMade = 4, KLiveReply = 5;
         // answers to an ask
         private const byte VNone = 0, VWait = 1, VOff = 2, VComing = 3, VSame = 4;
         // blob flag: the copy contains every change sent before it, so changes still waiting for that region can be dropped
@@ -47,6 +47,7 @@ namespace TLDCoop
 
         // ---- where this game is ----
         private string _hereKey, _hereScene;   // fully inside this region: may be asked for its state
+        internal string HereKey => _hereKey;   // 0.15 session guard: the region a leaving client hands to the host
         private string _hereSentKey;           // what the host was last told (client)
         private string _lastKey;               // newest save name the game itself used for a region
         private sealed class Transit
@@ -118,17 +119,17 @@ namespace TLDCoop
                 catch (Exception e) { CoopMod.Log($"Scene hand-over: could not hook {what}: {e.Message}"); return false; }
             }
             var t = typeof(HandoffPatches);
-            _canInject = Try("SaveGameSystem.LoadSceneData", () => h.Patch(
+            _canInject = Try("SaveGameSystem.LoadSceneData", () => HookGuard.Patch(h,
                 AccessTools.Method(typeof(SaveGameSystem), nameof(SaveGameSystem.LoadSceneData), new[] { typeof(string), typeof(string) }),
                 prefix: new HarmonyMethod(t, nameof(HandoffPatches.LoadSceneDataPrefix)),
                 postfix: new HarmonyMethod(t, nameof(HandoffPatches.LoadSceneDataPostfix))));
-            _canSeeSaves = Try("SaveGameSystem.SaveSceneData", () => h.Patch(
+            _canSeeSaves = Try("SaveGameSystem.SaveSceneData", () => HookGuard.Patch(h,
                 AccessTools.Method(typeof(SaveGameSystem), nameof(SaveGameSystem.SaveSceneData), new[] { typeof(SlotData), typeof(string) }),
                 postfix: new HarmonyMethod(t, nameof(HandoffPatches.SaveSceneDataPostfix))));
-            Try("GameManager.LoadScene", () => h.Patch(
+            Try("GameManager.LoadScene", () => HookGuard.Patch(h,
                 AccessTools.Method(typeof(GameManager), nameof(GameManager.LoadScene), new[] { typeof(string), typeof(string) }),
                 prefix: new HarmonyMethod(t, nameof(HandoffPatches.LoadScenePrefix))));
-            Try("SaveGameSystem.LoadSceneDataAdditive", () => h.Patch(
+            Try("SaveGameSystem.LoadSceneDataAdditive", () => HookGuard.Patch(h,
                 AccessTools.Method(typeof(SaveGameSystem), nameof(SaveGameSystem.LoadSceneDataAdditive), new[] { typeof(string), typeof(string) }),
                 prefix: new HarmonyMethod(t, nameof(HandoffPatches.LoadSceneDataAdditivePrefix))));
             CoopMod.Log($"Scene hand-over: hooks in place (load {_canInject}, save {_canSeeSaves}), setting {(SafePref() ? "on" : "off")}");
@@ -253,7 +254,7 @@ namespace TLDCoop
         private string _refusal = "";
 
         /// <summary>Have the game write the region we stand in into the slot right now, and return that entry.</summary>
-        private byte[] SerializeNow(string key)
+        internal byte[] SerializeNow(string key)
         {
             _refusal = "";
             if (string.IsNullOrEmpty(key) || _hereKey != key) { _refusal = $"this game stands in '{_hereKey ?? "-"}'"; return null; }
@@ -700,7 +701,7 @@ namespace TLDCoop
         // =====================================================================================
         // sending
         // =====================================================================================
-        private void SendBlob(byte to, byte kind, int askId, byte source, string key, string scene, byte[] data, byte flags = FComplete)
+        internal void SendBlob(byte to, byte kind, int askId, byte source, string key, string scene, byte[] data, byte flags = FComplete)
         {
             var w = _net.Begin(Msg.SceneBlob);
             w.Put(kind); w.Put(flags); w.Put(askId); w.Put(source); w.Put(key ?? ""); w.Put(scene ?? ""); w.Put(data.Length); w.Put(data);

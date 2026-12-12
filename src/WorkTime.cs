@@ -1,54 +1,93 @@
 using System;
+using System.Collections.Generic;
 using Il2Cpp;
+using LiteNetLib;
+using LiteNetLib.Utils;
 using UnityEngine;
 
 namespace TLDCoop
 {
     /// <summary>
-    /// Jobs take their time in a shared world. Alone, harvesting a carcass, breaking down a crate, crafting, reading,
-    /// repairing... fast-forward the clock: ten minutes go by in a few seconds. With friends there is one clock, so
-    /// one player's job must not move everybody's time (the host's used to), nor happen "for free" (a friend's used to:
-    /// their clock was simply set back afterwards).
+    /// Jobs and the shared clock. Alone, harvesting a carcass, breaking down a crate, crafting, reading, repairing,
+    /// fishing... fast-forward the clock: an hour goes by in a few seconds. With friends there is one clock.
     ///
-    /// How it works, the same for every job the game has, without touching any of them: the job runs as the game
-    /// always runs it (its clock speeds up, hunger, cold and tiredness add up for the time it takes). When it is done,
-    /// this player's clock is ahead of the shared one by the job's time. Then the player stays at the job (cannot
-    /// walk away, the friends see them kneel) and this game's clock stands still until the shared clock has caught up.
-    /// F8 ends the wait early; the job's time is then simply not counted for the world (the old way).
+    /// How it works (0.14.4, the players' choice after the first evenings together): every job runs exactly as the game
+    /// runs it alone, at the game's own speed (a few seconds). This player's clock races through the job's time as usual,
+    /// so hunger, cold and tiredness add up for the one who did the work. When the job is over, the world's clock moves on
+    /// for everybody at once. Nobody waits, nothing is stretched. (Before 0.14.4 jobs were stretched to their real length
+    /// or waited out afterwards: stretching piled up from one breakdown to the next, bug 20.)
     ///
-    /// The shared clock: on the host its own clock, except while the host itself is at a job (then it runs on at
-    /// normal speed from where it was); on a client the host's clock as last heard, carried on at normal speed.
-    /// Sleeping and passing time are not touched here: that is the shared sleep's business.
+    /// 0.15: the world's clock moves to an ABSOLUTE time, never by an amount. A job is measured from the world's clock at
+    /// the moment it began plus how far the job moved this game's own clock (clock changes made by the mod itself are not
+    /// counted). So two players who read for an hour at the same time move the world one hour, not two; a two-hour and a
+    /// one-hour job side by side move it two hours; a job that ends after a friend's longer one moves nothing more.
+    /// The host decides. A client asks with TimeJumpAsk ("the world should be at least here") and gets a JobAnswer; the
+    /// host moves its own clock, or, while it is in a job of its own, the world's clock the friends are told (its own clock
+    /// follows when its job ends: a host's clock is never moved under a job that is still running). Everybody hears
+    /// TimeJumped, with who did what for how long.
+    ///
+    /// The shared clock: on the host its own clock, except while the host itself is at a job (then it runs on at normal
+    /// speed from where the job began, plus what friends' jobs added); on a client the host's clock as last heard, carried
+    /// on at normal speed. Sleeping and passing time are the shared sleep's business; a job that ends just before a sleep
+    /// is counted before the sleep begins.
     /// </summary>
     internal sealed class WorkTime
     {
         internal static WorkTime Instance;
-        private const float Tolerance = 0.05f;     // hours (3 game minutes) of difference that are left alone
-        private const float GiveUpAhead = 8f;      // hours: more than this ahead is not a job, the old fix applies
+        private const float Tolerance = 0.05f;     // hours (3 game minutes): smaller differences are left alone
+        private const float LongestJob = 24f;      // hours: a job that seems longer is not believed (crafting a coat, the longest, is ~15 h)
         private const float CalmAfter = 1.5f;      // real seconds of normal speed before a job counts as finished
+        private const float AnswerWait = 15f;      // client: real seconds to wait for the host's answer
+        private const float QueuedWait = 90f;      // ... once the host said it moves the clock as soon as it can (it is loading)
+        private const float QueueKeep = 120f;      // host: real seconds a friend's ask is kept while this game cannot move its clock
+        private const float AnnounceFrom = 10f;    // game minutes: shorter jumps are not announced on screen
+        private const float LookBack = 0.3f;       // real seconds: a job noticed by its speed had already been running this long
+        private const float HostCatchUp = 0.005f;  // hours (18 game seconds): the host's clock joins the world's clock it announced
+        private const float MaxJobSeconds = 300f;  // real seconds: no job of the game keeps the clock fast longer than this
+        private bool _saidLongJob;
+
+        /// <summary>The host's answers to a TimeJumpAsk (Msg.JobAnswer).</summary>
+        internal const byte AnsMoved = 1, AnsAlready = 2, AnsQueued = 3, AnsTooFar = 4, AnsNotHere = 5;
 
         private readonly Network _net;
         private readonly Func<bool> _on, _shared;
+        private readonly Func<string> _myName;
 
+        // ---- watching this game's clock ----
         private float _prevLocal = -1f, _prevAt;
+        private bool _resetPrev;                   // the mod set the clock during this frame: the next step is not ours
         private bool _accel; private float _calmSince = -1f;
         private float _winStep, _winDt;
+        private float _maxScale = -1f;
+        private double _ownSum;                    // every step this game's own clock took (the mod's clock changes left out)
+        private struct Sample { public float T; public double Sum; public float World; }
+        private readonly Sample[] _ring = new Sample[40]; private int _ringN, _ringHead; private float _nextSample;
+        private float _lastSetAt = -100f;          // host: when this game last moved its own clock (a friend's job)
+
+        // ---- the world's clock ----
         private float _sharedHours = -1f;          // the world's clock as this game sees it
         private float _hostHours = -1f, _hostAt;   // client: last time the host spoke
 
-        internal bool Busy;
-        private float _savedScale = -1f, _maxScale = -1f;
-        private bool _lockedByUs;
-        private float _nextHud;
-        private bool _allowSnap;                   // client: let the clock be set back once (F8, or too far ahead)
-        private bool _waitForSync;                 // client: after F8, no new wait before the host's clock has been taken
+        // ---- the job running here now ----
+        private bool _jobOn;
+        private float _jobBase, _jobStartAt; private double _jobSum0;
+
+        // ---- client: asked the host to move the world's clock ----
+        private bool _jumpPending; private float _jumpTarget, _jumpAskedAt, _jumpDeadline, _askMin; private int _askId; private byte _askKind;
+        private int _answerFor; private float _answerUntil;   // settled by the clock before the answer came: its answer still gets its line
+
+        // ---- host: friends' asks it cannot act on yet (loading a scene) ----
+        private sealed class Ask { public byte From; public int Id; public float Target, Min, At; public byte Kind; }
+        private readonly List<Ask> _queue = new();
+
+        internal bool Busy;                        // (kept for the old wait; since 0.14.4 nobody waits)
 
         // ---- for the state dump ----
         internal float RatePerSecond;              // game hours per real second at normal speed
-        internal int Jobs, Waited, Aborted;
-        internal float LastAheadMin, LeftSeconds;
+        internal int Jobs, Jumps, JumpsAsked, JumpsDone, JumpsRefused, Aborted, Already, QueuedAsks, SetBySync, Simulated, Short;
+        internal float LastAheadMin, LeftSeconds, LastJumpMin, LastJobMin;
         internal string Last = "-";
-        private readonly System.Collections.Generic.Queue<string> _trace = new();
+        private readonly Queue<string> _trace = new();
         private float _traceUntil, _nextTrace;
         private void Trace(string line)
         {
@@ -56,148 +95,149 @@ namespace TLDCoop
             while (_trace.Count > 160) _trace.Dequeue();
         }
 
-        public WorkTime(Network net, Func<bool> on, Func<bool> shared)
+        public WorkTime(Network net, Func<bool> on, Func<bool> shared, Func<string> myName = null)
         {
-            Instance = this; _net = net; _on = on; _shared = shared;
+            Instance = this; _net = net; _on = on; _shared = shared; _myName = myName ?? (() => "?");
+            _net.OnMessage += OnMessage;
+            _net.OnStopped += () => ForgetAll("the session ended");
         }
 
-        // ---------------- the job itself takes its time ----------------
-        // Most jobs run a progress bar for a few real seconds while the game's clock races through their minutes.
-        // In a shared world the bar is stretched so that the clock runs at its normal speed through the job: the job
-        // takes as long as its minutes really last, nobody's clock gets ahead, nothing to wait out afterwards.
-        // Jobs whose bar cannot be stretched here still use the wait above.
-        internal int Stretched; internal float LastStretchFrom, LastStretchTo;
-        internal static bool InBreakDown;
-
+        /// <summary>Nothing to hook (jobs run as the game runs them, they are seen by the clock); the start-up log says how jobs work.</summary>
         internal static void ApplyPatches(HarmonyLib.Harmony h)
         {
-            int ok = 0, all = 0;
-            void P(Type t, string name, Type[] args, string prefix, string postfix = null)
-            {
-                all++;
-                try
-                {
-                    var m = HarmonyLib.AccessTools.Method(t, name, args);
-                    if (m == null) throw new MissingMethodException(name);
-                    h.Patch(m, prefix: prefix != null ? new HarmonyLib.HarmonyMethod(typeof(WorkTimePatches), prefix) : null,
-                               postfix: postfix != null ? new HarmonyLib.HarmonyMethod(typeof(WorkTimePatches), postfix) : null);
-                    ok++;
-                }
-                catch (Exception e) { CoopMod.Log($"Job time: could not hook {t.Name}.{name} ({e.Message})"); }
-            }
-            var gp = typeof(Panel_GenericProgressBar);
-            foreach (var m in gp.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
-            {
-                if (m.Name != nameof(Panel_GenericProgressBar.Launch)) continue;
-                var ps = m.GetParameters();
-                if (ps.Length < 3 || ps[1].ParameterType != typeof(float) || ps[2].ParameterType != typeof(float)) continue;
-                all++;
-                try { h.Patch(m, prefix: new HarmonyLib.HarmonyMethod(typeof(WorkTimePatches), nameof(WorkTimePatches.LaunchPrefix))); ok++; }
-                catch (Exception e) { CoopMod.Log($"Job time: could not hook a progress bar ({e.Message})"); }
-            }
-            P(typeof(Panel_BreakDown), nameof(Panel_BreakDown.OnBreakDown), Type.EmptyTypes, nameof(WorkTimePatches.BreakDownPrefix), nameof(WorkTimePatches.BreakDownPostfix));
-            P(typeof(TimeOfDay), nameof(TimeOfDay.Accelerate), new[] { typeof(float), typeof(float), typeof(bool) }, nameof(WorkTimePatches.AcceleratePrefix));
-            CoopMod.Log($"Job time: {ok} of {all} hooks in place (jobs take their real time in a shared world)");
+            CoopMod.Log("Job time: jobs run at the game's own speed; when one ends, the world's clock moves for everybody to where the job brought it (jobs at the same time count once)");
         }
 
-        /// <summary>Real seconds a job of these game minutes lasts at the clock's normal speed; 0 = leave it as the game made it.</summary>
-        internal float StretchSeconds(float gameMinutes, float realSeconds)
+        // ---------------- when this runs ----------------
+        /// <summary>Playing together right now (the host with somebody connected, a client in the shared world).</summary>
+        private bool InSession()
         {
             try
             {
-                if (!Active() || SleepSync.LocalSleep() != 0 || gameMinutes <= 0f) return 0f;
-                float r0 = RatePerSecond > 0f ? RatePerSecond : 0f;
-                if (r0 <= 0f) { try { float day = GameManager.GetTimeOfDayComponent().GetDayLengthSeconds(); if (day > 60f) r0 = 24f / day; } catch { } }
-                if (r0 <= 0f) return 0f;
-                float want = gameMinutes / 60f / r0;
-                if (want <= realSeconds * 1.05f || want > 7200f) return 0f;
-                return want;
-            }
-            catch { return 0f; }
-        }
-
-        internal void Note(string what, float from, float to)
-        {
-            Stretched++; LastStretchFrom = from; LastStretchTo = to;
-            Last = $"{what}: {from:0.0} s stretched to {to:0} s (the job's real time)";
-            CoopMod.Log("Job time: " + Last);
-        }
-
-        private bool Active()
-        {
-            try
-            {
-                if (!_on() || !WorldSync.InGame() || WorldSync.Loading()) return false;
+                if (!_on()) return false;
                 if (_net.Mode == NetMode.Host) return _net.Remotes.Count > 0;
                 return _net.Mode == NetMode.Client && _net.IsConnected && _shared();
             }
             catch { return false; }
         }
 
+        /// <summary>... and in the world, past any loading.</summary>
+        private bool Active()
+        {
+            try { return InSession() && WorldSync.InGame() && !WorldSync.Loading(); }
+            catch { return false; }
+        }
+
+        internal float Rate() => RatePerSecond > 0f ? RatePerSecond : 24f / 4320f;
+
+        /// <summary>A job of this player's is running (or has just ended and is not counted yet).</summary>
+        internal bool JobOn => _jobOn;
+        internal float JobStartAt => _jobStartAt;
+        /// <summary>Client: the world's clock has been asked to move and the host has not answered yet.</summary>
+        internal bool JumpPending => _jumpPending;
+        /// <summary>The world's clock as this game sees it (game hours), or -1.</summary>
+        internal float WorldHours => _sharedHours;
+
+        /// <summary>Game minutes the running job has added so far beyond the clock's normal pace (0 when none).</summary>
+        internal float JobGainMin()
+        {
+            if (!_jobOn) return 0f;
+            float now = Time.realtimeSinceStartup;
+            return Mathf.Max(0f, (float)((_ownSum - _jobSum0 - (now - _jobStartAt) * Rate()) * 60.0));
+        }
+
+        // ---------------- WorldSync asks (its file calls these) ----------------
         /// <summary>Client: the host's clock arrived (every second).</summary>
         internal void HostClock(float hours) { _hostHours = hours; _hostAt = Time.realtimeSinceStartup; }
 
-        /// <summary>Client: may the time sync set this game's clock back to the host's now? Not while a job's time is being waited out.</summary>
+        /// <summary>
+        /// Client: may the time sync set this game's clock back to the host's now? Not during a job (its time is counted
+        /// when it ends), nor while the host is moving the world's clock to where the job brought ours.
+        /// </summary>
         internal bool HoldsAhead()
         {
-            if (_allowSnap) { _allowSnap = false; return false; }
             if (!Active()) return false;
-            if (!Busy && !_accel && _prevLocal >= 0f && RatePerSecond > 0f)
+            if (_accel || _jobOn || _jumpPending)
             {
-                try
-                {
-                    float local = GameManager.GetUniStorm().GetElapsedHours(), dt = Time.realtimeSinceStartup - _prevAt;
-                    float sc0 = GameManager.GetTimeOfDayComponent().GetDayLengthScale();
-                    if (_maxScale > 0f && sc0 < _maxScale * 0.5f) { _accel = true; _calmSince = -1f; Last = "a job is speeding up the clock (seen by the time sync)"; }
-                    if (dt > 0f && local - _prevLocal > dt * RatePerSecond * 4f && local - _prevLocal > 0.00002f) { _accel = true; _calmSince = -1f; Last = "a job started speeding up the clock (seen by the time sync)"; }
-                }
-                catch { }
+                Trace($"time sync asks: hold (job={_jobOn} accel={_accel} jump={_jumpPending})");
+                return true;
             }
-            Trace($"time sync asks: hold={Busy || _accel} (busy={Busy} accel={_accel})");
-            return Busy || _accel;
+            // a job may have begun since our own look this frame: its speed-up is already visible here
+            try
+            {
+                var tod = GameManager.GetTimeOfDayComponent();
+                if (_maxScale > 0f && tod != null && tod.GetDayLengthScale() < _maxScale * 0.5f) { Trace("time sync asks: hold (a job is speeding up the clock)"); return true; }
+                if (_prevLocal >= 0f && RatePerSecond > 0f)
+                {
+                    float dt = Time.realtimeSinceStartup - _prevAt, d = GameManager.GetUniStorm().GetElapsedHours() - _prevLocal;
+                    if (dt > 0f && d > dt * RatePerSecond * 4f && d > 0.00002f) { Trace("time sync asks: hold (the clock just ran fast)"); return true; }
+                }
+            }
+            catch { }
+            return false;
         }
 
-        /// <summary>Client: the time sync has just set this game's clock: start measuring afresh (that jump was no job).</summary>
+        /// <summary>Client: the time sync has just set this game's clock: that change is no job of ours.</summary>
         internal void ClockSetBySync()
         {
-            Trace("clock set by the time sync" + (Busy ? " (while busy!)" : ""));
-            _prevLocal = -1f; _waitForSync = false;
-            if (!Busy) _accel = false;
+            SetBySync++;
+            Trace("clock set by the time sync" + (_jobOn ? " (during a job: not counted as the job's time)" : ""));
+            _prevLocal = -1f; _winStep = 0f; _winDt = 0f;
         }
 
-        /// <summary>Host: the clock the friends are told (its own, unless the host is at a job).</summary>
+        /// <summary>Host: the clock the friends are told: its own, unless the host is in the middle of a job.</summary>
         internal void SharedForSending(ref float hours, ref float norm, ref int day)
         {
-            if (_net.Mode != NetMode.Host || !(Busy || _accel) || _sharedHours < 0f) return;
-            float back = hours - _sharedHours;
-            if (back <= 0f || back > GiveUpAhead) return;
+            if (_net.Mode != NetMode.Host || !(_jobOn || _accel) || _sharedHours < 0f) return;
+            float delta = _sharedHours - hours;
+            if (Mathf.Abs(delta) < 0.0001f || Mathf.Abs(delta) > LongestJob + 1f) return;
             hours = _sharedHours;
-            norm -= back / 24f;
-            while (norm < 0f) { norm += 1f; day--; }
+            Shift(ref norm, ref day, delta);
         }
 
-        /// <summary>The friends see a player who is waiting out a job kneel at it.</summary>
+        /// <summary>The friends see a player who is waiting out a job kneel at it (since 0.14.4 nobody waits).</summary>
         internal bool Kneeling => Busy;
 
+        // ---------------- every frame ----------------
         public void Update()
         {
             float now = Time.realtimeSinceStartup;
-            if (!Active() || SleepSync.LocalSleep() != 0)
+            if (!InSession())
             {
-                if (Busy) EndBusy("not playing together any more, or sleeping");
-                _accel = false; _prevLocal = -1f; _sharedHours = -1f;
+                if (_jobOn || _jumpPending || _queue.Count > 0 || _sharedHours >= 0f || _prevLocal >= 0f) ForgetAll("not playing together any more");
                 return;
             }
-            UniStormWeatherSystem uni; TimeOfDay tod;
-            try { uni = GameManager.GetUniStorm(); tod = GameManager.GetTimeOfDayComponent(); } catch { return; }
-            if (uni == null || tod == null) return;
-            float local = uni.GetElapsedHours();
+            if (_net.Mode == NetMode.Host) ExpireQueue(now);
 
-            // normal speed: the slowest the clock has run while we were not holding it (a job's speed-up only ever makes
-            // it faster, so the smallest rate seen is the normal one); the normal day-length scale is the largest seen
+            UniStormWeatherSystem uni = null; TimeOfDay tod = null;
+            try { uni = GameManager.GetUniStorm(); tod = GameManager.GetTimeOfDayComponent(); } catch { }
+            if (!Active() || uni == null || tod == null)
+            {
+                // loading a scene, the main menu: no job can run; one that has just ended still counts
+                if (_jobOn && uni != null) { try { FinishJob(now, uni, tod, "a loading screen came"); } catch (Exception e) { _jobOn = false; CoopMod.Log("Job time: " + e.Message); } }
+                StopWatching();
+                if (_net.Mode == NetMode.Client) { ClientWorld(now); SettleClient(now); }
+                return;
+            }
+
+            float local = uni.GetElapsedHours();
+            float r0 = Rate();
+
+            if (SleepSync.LocalSleep() != 0)
+            {
+                // a job that ended just before the sleep counts first (its calm would never come: the sleep's own speed-up follows)
+                if (_jobOn) FinishJob(now, uni, tod, "a sleep began");
+                if (_net.Mode == NetMode.Host) { RunQueue(uni, tod, now); try { _sharedHours = uni.GetElapsedHours(); } catch { _sharedHours = local; } }
+                else { ClientWorld(now); SettleClient(now); }
+                StopWatching();
+                return;
+            }
+
+            // normal speed: the slowest the clock has run (a job's speed-up only ever makes it faster); the normal day-length
+            // scale is the largest seen while no job runs
             float sc = 1f;
             try { sc = tod.GetDayLengthScale(); } catch { }
-            if (!Busy)
+            if (!_accel)
             {
                 if (sc > _maxScale && sc < 1000f) _maxScale = sc;
                 try
@@ -207,26 +247,43 @@ namespace TLDCoop
                 }
                 catch { }
             }
-            bool scaleNormal = _maxScale <= 0f || sc >= _maxScale * 0.999f;
-            float r0 = RatePerSecond > 0f ? RatePerSecond : 24f / 4320f;
 
-            if (_prevLocal < 0f) { _prevLocal = local; _prevAt = now; _sharedHours = local; return; }
+            if (_prevLocal < 0f)
+            {
+                _resetPrev = false;
+                _prevLocal = local; _prevAt = now;
+                UpdateWorld(now, local, 0f, r0);
+                PushSample(now, true);
+                if (_net.Mode == NetMode.Host) RunQueue(uni, tod, now); else SettleClient(now);
+                if (_resetPrev) { _resetPrev = false; _prevLocal = -1f; } // a friend's job just moved this clock: measure afresh
+                return;
+            }
             float dt = now - _prevAt; if (dt <= 0f) return;
             float step = local - _prevLocal;
+            _ownSum += step;
 
-            // is the clock running fast right now (a job passing time)?
-            // (the game's jobs make the day shorter: the scale is the sure sign; the measured speed catches anything else.
-            // At 170 frames a second one frame of a 16x speed-up is only 0.0003 h, so no big fixed margin here)
-            // the speed is judged over a quarter of a second: single frames are uneven (a hitch looks like a speed-up)
+            // is the clock running fast right now (a job passing time)? The game's jobs make the day shorter: the scale is
+            // the sure sign; the measured speed catches anything else. The speed is judged over a quarter of a second:
+            // single frames are uneven, a hitch looks like a speed-up.
             _winStep += step; _winDt += dt;
             bool fastByRate = false;
             if (_winDt >= 0.25f) { fastByRate = _winStep > _winDt * r0 * 4f; _winStep = 0f; _winDt = 0f; }
-            bool fastNow = !Busy && ((_maxScale > 0f && sc < _maxScale * 0.5f) || fastByRate);
-            bool wasAccel = _accel;
+            bool fastNow = (_maxScale > 0f && sc < _maxScale * 0.5f) || fastByRate;
+            if (_jobOn && now - _jobStartAt > MaxJobSeconds)
+            {
+                // no job of the game keeps the clock fast this long (fishing twelve hours takes about a minute): the normal speed
+                // was measured wrong. Drop it uncounted and measure again, rather than hold this clock off the world's for good.
+                if (!_saidLongJob) { _saidLongJob = true; CoopMod.Log($"Job time: the clock has looked fast for {MaxJobSeconds:0} s (day length scale {sc:0.####}, largest seen {_maxScale:0.####}): not a job; measuring the normal speed again (said once)"); }
+                _jobOn = false; _accel = false; _calmSince = -1f; Short++;
+                try { JobSync.OnJobEnd(0, 0f, false); } catch { }
+                _maxScale = sc; RatePerSecond = 0f; fastNow = false;
+                Last = "a speed-up that never ended was dropped (normal speed measured again)";
+            }
             if (fastNow)
             {
-                if (!_accel) Last = $"a job started speeding up the clock at {now:0.0} s";
+                if (!_jobOn) StartJob(now, r0);
                 _accel = true; _calmSince = -1f;
+                _traceUntil = now + 15f;
             }
             else if (_accel)
             {
@@ -234,152 +291,473 @@ namespace TLDCoop
                 if (now - _calmSince > CalmAfter) _accel = false;
             }
 
-            // the world's clock
-            if (_net.Mode == NetMode.Host)
-            {
-                if (!wasAccel && !_accel && !Busy) _sharedHours = local;   // (not in the frame the job ends: that would hide its time)
-                else _sharedHours += dt * r0;
-            }
-            else if (_hostAt > 0f)
-                _sharedHours = _hostHours + (now - _hostAt) * r0;
+            UpdateWorld(now, local, dt, r0);
+            if (_jobOn && !_accel) FinishJob(now, uni, tod, "the job is over");
+            PushSample(now, false);
+            if (_net.Mode == NetMode.Host) RunQueue(uni, tod, now); else SettleClient(now);
 
-            float ahead = local - _sharedHours;
-            if (_waitForSync && ahead <= Tolerance) _waitForSync = false;
-            if (fastNow) _traceUntil = now + 15f;
             if (now < _traceUntil && now >= _nextTrace)
             {
                 _nextTrace = now + 0.2f;
-                Trace(FormattableString.Invariant($"local={local:0.0000} shared={_sharedHours:0.0000} ahead_min={ahead * 60f:0.0} step/dt={(step / dt) * 60f:0.00}min/s r0={r0 * 60f:0.000} sc={sc:0.0000} max={_maxScale:0.0000} accel={_accel} fast={fastNow} busy={Busy} calm={(_calmSince > 0 ? now - _calmSince : -1):0.0}"));
+                Trace(FormattableString.Invariant($"local={local:0.0000} world={_sharedHours:0.0000} own_min={(_jobOn ? (_ownSum - _jobSum0) * 60.0 : 0.0):0.0} step/dt={(step / dt) * 60f:0.00}min/s r0={r0 * 60f:0.000} sc={sc:0.0000} max={_maxScale:0.0000} accel={_accel} job={_jobOn} fast={fastNow} jump={_jumpPending}"));
             }
-            if (!Busy && !_accel && scaleNormal && !_waitForSync && ahead > Tolerance)
+            if (_resetPrev) { _resetPrev = false; _prevLocal = -1f; }
+            else { _prevLocal = local; _prevAt = now; }
+        }
+
+        /// <summary>The world's clock: the host's own (or, under its job, run on at normal speed); a client's the host's as last heard.</summary>
+        private void UpdateWorld(float now, float local, float dt, float r0)
+        {
+            if (_net.Mode == NetMode.Host)
             {
-                if (ahead < GiveUpAhead) StartBusy(tod, ahead, r0);
-                else if (_net.Mode == NetMode.Client) { _allowSnap = true; Last = $"{ahead:0.0} h ahead of the host: not a job, the clock is set back"; }
+                if (!_jobOn && !_accel) _sharedHours = local;
+                else if (_sharedHours < 0f) _sharedHours = local;
+                else _sharedHours += dt * r0;
             }
-            if (Busy)
+            else ClientWorld(now, local);
+        }
+
+        private void ClientWorld(float now, float local = -1f)
+        {
+            if (_hostAt > 0f) _sharedHours = _hostHours + (now - _hostAt) * Rate();
+            else if (local >= 0f) _sharedHours = local;
+        }
+
+        private void PushSample(float now, bool force)
+        {
+            if (!force && now < _nextSample) return;
+            _nextSample = now + 0.04f;
+            _ring[_ringHead] = new Sample { T = now, Sum = _ownSum, World = _sharedHours };
+            _ringHead = (_ringHead + 1) % _ring.Length;
+            if (_ringN < _ring.Length) _ringN++;
+        }
+
+        /// <summary>The newest sample at least `back` seconds old (the oldest one if none is that old).</summary>
+        private bool PickSample(float now, float back, out Sample s)
+        {
+            s = default;
+            if (_ringN == 0) return false;
+            for (int i = 1; i <= _ringN; i++)
             {
-                LeftSeconds = Mathf.Max(0f, ahead / r0);
-                if (ahead <= 0.002f) { Waited++; EndBusy("the world's clock caught up"); }
-                else
+                var c = _ring[(_ringHead - i + _ring.Length) % _ring.Length];
+                s = c;
+                if (c.T <= now - back) return true;
+            }
+            return true; // the oldest one
+        }
+
+        private void StopWatching()
+        {
+            _accel = false; _calmSince = -1f; _prevLocal = -1f; _resetPrev = false; _winStep = 0f; _winDt = 0f; _ringN = 0;
+        }
+
+        private void ForgetAll(string why)
+        {
+            // asks this host still holds: the friends must not wait for them
+            if (_queue.Count > 0 && _net.Mode == NetMode.Host) foreach (var a in _queue) Answer(a, AnsNotHere, 0f, 0f);
+            _queue.Clear();
+            bool had = _jobOn || _jumpPending;
+            StopWatching();
+            _jobOn = false; _jumpPending = false; _answerFor = 0; _sharedHours = -1f; _hostAt = 0f; _hostHours = -1f;
+            // the normal speed is measured again in the next session (another save may run another day length)
+            _maxScale = -1f; RatePerSecond = 0f;
+            try { JobSync.OnJobEnd(0, 0f, false); } catch { }
+            if (had) { Last = "job time stopped: " + why; CoopMod.Log("Job time: " + Last); }
+        }
+
+        // ---------------- a job ----------------
+        private void StartJob(float now, float r0)
+        {
+            // the job began a little before its speed was noticed: measure it from just before
+            float world = _sharedHours; double sum0 = _ownSum; float t0 = now;
+            if (PickSample(now, LookBack, out var s))
+            {
+                t0 = s.T; sum0 = s.Sum;
+                if (_net.Mode == NetMode.Host)
                 {
-                    KeepLocked();
-                    if (now >= _nextHud)
-                    {
-                        _nextHud = now + 6f;
-                        int s = Mathf.CeilToInt(LeftSeconds);
-                        Hud(L.T($"İş sürüyor ({s / 60}:{s % 60:00} kaldı). F8: beklemeden bitir.", $"Still working ({s / 60}:{s % 60:00} left). F8: finish without waiting."));
-                    }
+                    // the host's own clock was the world's clock until now; if a friend's job moved it meanwhile, from there
+                    world = _lastSetAt > s.T && _sharedHours >= 0f ? Mathf.Max(s.World, _sharedHours - (now - s.T) * r0) : s.World;
+                    if (world >= 0f) _sharedHours = world + (now - s.T) * r0; // the friends are told the clock without this job's start
                 }
+                else world = Mathf.Max(s.World, _sharedHours - (now - s.T) * r0); // the host may have moved the world meanwhile
             }
-            _prevLocal = uni.GetElapsedHours(); _prevAt = now;
+            if (world < 0f) { try { world = GameManager.GetUniStorm().GetElapsedHours(); } catch { world = 0f; } }
+            // a client whose last job is still being counted by the host goes on from where that job brought it
+            if (_net.Mode == NetMode.Client && _jumpPending) world = Mathf.Max(world, _jumpTarget);
+            _jobOn = true; _jobBase = world; _jobSum0 = sum0; _jobStartAt = t0;
+            Jobs++;
+            Last = $"a job started speeding up the clock at {now:0.0} s";
+            Trace(FormattableString.Invariant($"job start: world={world:0.0000} looked back {now - t0:0.00} s"));
+            try { JobSync.OnJobStart(); } catch { }
         }
 
-        private void StartBusy(TimeOfDay tod, float ahead, float r0)
+        /// <summary>The job is over (or a sleep or a loading screen cuts it off): the world's clock goes to where it brought ours.</summary>
+        private void FinishJob(float now, UniStormWeatherSystem uni, TimeOfDay tod, string why)
         {
-            Busy = true; Jobs++;
-            LastAheadMin = ahead * 60f;
-            LeftSeconds = ahead / r0;
-            try { _savedScale = _maxScale > 0f ? _maxScale : tod.GetDayLengthScale(); tod.SetDayLengthScale(_savedScale * 100000f); } catch (Exception e) { _savedScale = -1f; CoopMod.Log("Job time: could not hold the clock: " + e.Message); }
-            KeepLocked();
-            _nextHud = 0f;
-            Last = $"job of {LastAheadMin:0} game min done: waiting {LeftSeconds:0} s for the world's clock";
+            double own = _ownSum - _jobSum0;
+            float target = _jobBase + (float)own;
+            float jobMin = Mathf.Max(0f, (float)((own - (now - _jobStartAt) * Rate()) * 60.0));
+            byte kind = 0; try { kind = JobSync.Kind; } catch { }
+            _jobOn = false; _accel = false; _calmSince = -1f;
+            LastJobMin = jobMin;
+            bool counts = jobMin >= Tolerance * 60f;
+            try { JobSync.OnJobEnd(kind, jobMin, counts); } catch { }
+            Trace(FormattableString.Invariant($"job end ({why}): own {own * 60.0:0.0} min, job {jobMin:0.0} min, target {target:0.0000}"));
+            // the host always settles: a friend's job may have moved the world's clock while this one ran, however short it was
+            if (_net.Mode == NetMode.Host) { HostFinish(target, jobMin, kind, uni, tod, now, counts); return; }
+            if (!counts) { Short++; Last = $"a short speed-up ({jobMin:0.0} game min): the world's clock stays"; return; }
+            ClientAsk(target, jobMin, kind, uni, tod, now);
+        }
+
+        private void HostFinish(float target, float jobMin, byte kind, UniStormWeatherSystem uni, TimeOfDay tod, float now, bool counts = true)
+        {
+            float local = uni.GetElapsedHours();
+            float before = _sharedHours >= 0f ? _sharedHours : local; // the world's clock as the friends were told it
+            float world = Mathf.Max(before, target);
+            if (world - before > LongestJob)
+            {
+                // not believable as a job: this game's clock is the world's clock, as it always was for the host
+                world = local;
+                CoopMod.Log($"Job time: a job of {jobMin:0} game min is not believable; the world's clock follows this game's");
+            }
+            try
+            {
+                // a friend's job moved the world past ours: our clock goes there too, even by a little (the friends were told it)
+                if (world - local > HostCatchUp) SetClock(uni, tod, world - local, now);
+                else if (local - world > Tolerance) world = local;                       // a step we did not count: our clock wins
+            }
+            catch (Exception e) { CoopMod.Log("Job time: moving this game's clock to the world's failed: " + e.Message); }
+            _sharedHours = world;
+            try { WorldSync.Instance?.SendTimeNow(); } catch { }
+            float moved = (world - before) * 60f;
+            LastAheadMin = jobMin;
+            if (!counts)
+            {
+                Short++;
+                Last = $"a short speed-up ({jobMin:0.0} game min): the world's clock stays" + (world - local > Tolerance ? " (this game's clock caught up with a friend's job)" : "");
+            }
+            else if (moved >= Tolerance * 60f)
+            {
+                Jumps++; LastJumpMin = moved;
+                Announce(Protocol.HostId, _myName(), moved, kind, jobMin);
+                Last = $"job of {jobMin:0} game min ({JobSync.KindName(kind)}) done: the world's clock moved on {moved:0} min for everybody";
+                CoopMod.Log("Job time: " + Last);
+                if (moved >= AnnounceFrom) Hud(JobSync.OwnLine(kind, jobMin, moved));
+            }
+            else
+            {
+                Already++;
+                Last = $"job of {jobMin:0} game min ({JobSync.KindName(kind)}) done: a friend's job had already moved the world's clock past it";
+                CoopMod.Log("Job time: " + Last);
+            }
+        }
+
+        private void ClientAsk(float target, float jobMin, byte kind, UniStormWeatherSystem uni, TimeOfDay tod, float now)
+        {
+            float world = _sharedHours >= 0f ? _sharedHours : uni.GetElapsedHours();
+            LastAheadMin = jobMin;
+            if (target <= world + Tolerance)
+            {
+                Already++;
+                Last = $"job of {jobMin:0} game min ({JobSync.KindName(kind)}) done: the world's clock is already past it";
+                CoopMod.Log("Job time: " + Last);
+                return;
+            }
+            if (target - world > LongestJob)
+            {
+                JumpsRefused++;
+                Last = $"a job of {(target - world):0.0} h is not believable: this game follows the host's clock";
+                CoopMod.Log("Job time: " + Last);
+                return;
+            }
+            float local = uni.GetElapsedHours(), norm = 0f; int day = 0;
+            try { norm = tod.GetNormalizedTime(); } catch { try { norm = uni.m_NormalizedTime; } catch { } }
+            try { day = uni.GetDayNumber(); } catch { }
+            Shift(ref norm, ref day, target - local);
+            if (++_askId <= 0) _askId = 1;
+            var w = _net.Begin(Msg.TimeJumpAsk);
+            w.Put(target); w.Put(norm); w.Put(day); w.Put(jobMin);
+            w.Put(_askId); w.Put(kind); // since 0.15 (read only if present)
+            _net.Send(w, DeliveryMethod.ReliableOrdered);
+            _jumpPending = true; _jumpTarget = target; _jumpAskedAt = now; _jumpDeadline = now + AnswerWait; _askMin = jobMin; _askKind = kind;
+            JumpsAsked++;
+            Last = FormattableString.Invariant($"job of {jobMin:0} game min ({JobSync.KindName(kind)}) done: asked the host to move the world's clock to {target:0.000} h");
             CoopMod.Log("Job time: " + Last);
         }
 
-        private void KeepLocked()
+        /// <summary>Client: is the world's clock where our job asked it to be (or has the host given up)?</summary>
+        private void SettleClient(float now)
         {
-            try
+            if (!_jumpPending) return;
+            if (_sharedHours >= 0f && _sharedHours >= _jumpTarget - Tolerance)
             {
-                var pm = GameManager.GetPlayerManagerComponent();
-                if (pm == null) return;
-                if (CoopMod.Instance?.Downed?.LocalDowned == true) return;
-                if (pm.GetControlMode() == PlayerControlMode.Normal) { pm.SetControlMode(PlayerControlMode.Locked); _lockedByUs = true; }
+                // the host's clock came before its answer (they travel on different channels): the answer still says how much it moved
+                _jumpPending = false; JumpsDone++;
+                _answerFor = _askId; _answerUntil = now + 20f;
+                Last = $"the world's clock is where the job brought it ({_askMin:0} game min)";
+                CoopMod.Log("Job time: " + Last);
             }
-            catch { }
+            else if (now > _jumpDeadline)
+            {
+                _jumpPending = false; JumpsRefused++;
+                Last = "no answer from the host: this game follows the host's clock again (the job's time is not counted for the world)";
+                CoopMod.Log("Job time: " + Last);
+            }
         }
 
-        private void EndBusy(string why)
+        // ---------------- messages ----------------
+        private void OnMessage(byte from, NetDataReader r, Msg msg)
         {
-            Busy = false; LeftSeconds = 0f;
-            try
+            if (msg == Msg.TimeJumpAsk && _net.Mode == NetMode.Host)
             {
-                var tod = GameManager.GetTimeOfDayComponent();
-                if (tod != null && _savedScale > 0f) tod.SetDayLengthScale(_savedScale);
+                float h = r.GetFloat(), norm = r.GetFloat(); int day = r.GetInt(); float mins = r.GetFloat();
+                int askId = r.AvailableBytes >= 4 ? r.GetInt() : 0;
+                byte kind = r.AvailableBytes >= 1 ? r.GetByte() : (byte)0;
+                OnAsk(new Ask { From = from, Id = askId, Target = h, Min = mins, Kind = kind, At = Time.realtimeSinceStartup });
             }
-            catch { }
-            _savedScale = -1f;
-            try
+            else if (msg == Msg.TimeJumped && _net.Mode == NetMode.Client)
             {
-                var pm = GameManager.GetPlayerManagerComponent();
-                if (_lockedByUs && pm != null && pm.GetControlMode() == PlayerControlMode.Locked && CoopMod.Instance?.Downed?.LocalDowned != true)
-                    pm.SetControlMode(PlayerControlMode.Normal);
+                byte who = r.GetByte(); string name = r.GetString(); float mins = r.GetFloat();
+                byte kind = r.AvailableBytes >= 1 ? r.GetByte() : (byte)0;
+                float jobMin = r.AvailableBytes >= 4 ? r.GetFloat() : mins;
+                if (who != _net.LocalId && mins >= AnnounceFrom) Hud(JobSync.FriendLine(name, kind, jobMin, mins));
+                CoopMod.Log($"Job time: {name}'s job ({JobSync.KindName(kind)}, {jobMin:0} game min) moved the world's clock on {mins:0} game min");
             }
-            catch { }
-            _lockedByUs = false;
-            Last = "wait over: " + why;
-            CoopMod.Log("Job time: " + Last);
-            if (why.StartsWith("the world")) Hud(L.T("İş bitti.", "Done."));
+            else if (msg == Msg.JobAnswer && _net.Mode == NetMode.Client)
+            {
+                int askId = r.GetInt(); byte result = r.GetByte(); float world = r.GetFloat(); float moved = r.AvailableBytes >= 4 ? r.GetFloat() : 0f;
+                OnAnswer(askId, result, world, moved);
+            }
         }
 
-        /// <summary>F8 (or the harness): stop waiting. The job's time then does not count for the world.</summary>
+        /// <summary>Host: a friend's job is over; the world's clock should be at least where it brought theirs.</summary>
+        private void OnAsk(Ask a)
+        {
+            string who = NameOf(a.From);
+            if (!InSession()) { Answer(a, AnsNotHere, 0f, 0f); CoopMod.Log($"Job time: {who} asked to move the clock, but this game is not in the shared world"); return; }
+            UniStormWeatherSystem uni = null; TimeOfDay tod = null;
+            try { uni = GameManager.GetUniStorm(); tod = GameManager.GetTimeOfDayComponent(); } catch { }
+            if (!Active() || uni == null)
+            {
+                // loading a scene: moved as soon as this game is back in the world
+                _queue.Add(a); QueuedAsks++;
+                Answer(a, AnsQueued, 0f, 0f);
+                CoopMod.Log($"Job time: {who}'s job ({a.Min:0} game min) waits until this game is back in the world");
+                return;
+            }
+            ApplyAsk(a, uni, tod, Time.realtimeSinceStartup);
+        }
+
+        private void ApplyAsk(Ask a, UniStormWeatherSystem uni, TimeOfDay tod, float now)
+        {
+            string who = NameOf(a.From);
+            try
+            {
+                // the friend's clock has gone on at normal speed since it asked (held there by its game, never set back):
+                // so has the target (a few game seconds normally; the whole wait when the ask waited for a loading screen)
+                a.Target += Mathf.Clamp(now - a.At, 0f, QueueKeep) * Rate(); a.At = now;
+                float local = uni.GetElapsedHours();
+                bool busy = _jobOn || _accel;
+                float world = busy && _sharedHours >= 0f ? _sharedHours : local;
+                float gain = a.Target - world;
+                if (gain <= Tolerance)
+                {
+                    Already++;
+                    Answer(a, AnsAlready, world, 0f);
+                    CoopMod.Log($"Job time: {who}'s job ({JobSync.KindName(a.Kind)}, {a.Min:0} game min): the world's clock is already there");
+                    return;
+                }
+                if (gain > LongestJob)
+                {
+                    JumpsRefused++;
+                    Answer(a, AnsTooFar, world, 0f);
+                    CoopMod.Log($"Job time: {who} asked to move the clock {gain:0.0} h on: not believable as a job, not done");
+                    return;
+                }
+                // under a job of our own our clock must not jump: the world's clock (what the friends are told) moves now,
+                // ours follows when our job ends
+                if (busy) _sharedHours = a.Target;
+                else { SetClock(uni, tod, a.Target - local, now); _sharedHours = a.Target; }
+                try { WorldSync.Instance?.SendTimeNow(); } catch { }
+                float moved = gain * 60f;
+                Jumps++; LastJumpMin = moved;
+                Announce(a.From, who, moved, a.Kind, a.Min);
+                Answer(a, AnsMoved, a.Target, moved);
+                Last = $"{who}'s job ({JobSync.KindName(a.Kind)}, {a.Min:0} game min): the world's clock moved on {moved:0} min" + (busy ? " (this game's own clock follows when its job ends)" : "");
+                CoopMod.Log("Job time: " + Last);
+                if (moved >= AnnounceFrom) Hud(JobSync.FriendLine(who, a.Kind, a.Min, moved));
+            }
+            catch (Exception e) { Answer(a, AnsNotHere, 0f, 0f); CoopMod.Log($"Job time: moving the clock on for {who} failed: {e.Message}"); }
+        }
+
+        private void RunQueue(UniStormWeatherSystem uni, TimeOfDay tod, float now)
+        {
+            if (_queue.Count == 0) return;
+            var list = _queue.ToArray(); _queue.Clear();
+            foreach (var a in list) ApplyAsk(a, uni, tod, now);
+        }
+
+        private void ExpireQueue(float now)
+        {
+            for (int i = _queue.Count - 1; i >= 0; i--)
+            {
+                if (now - _queue[i].At <= QueueKeep) continue;
+                Answer(_queue[i], AnsNotHere, 0f, 0f);
+                CoopMod.Log($"Job time: {NameOf(_queue[i].From)}'s job waited too long for this game to be back in the world; not counted");
+                _queue.RemoveAt(i);
+            }
+        }
+
+        /// <summary>Host: tell the friend who asked what became of it (askId 0 = an ask without id: nobody waits for an answer).</summary>
+        private void Answer(Ask a, byte result, float world, float moved)
+        {
+            if (a.Id == 0) return;
+            try
+            {
+                var w = _net.Begin(Msg.JobAnswer);
+                w.Put(a.Id); w.Put(result); w.Put(world); w.Put(moved);
+                _net.SendTo(a.From, w, DeliveryMethod.ReliableOrdered);
+            }
+            catch (Exception e) { CoopMod.Log("Job time: answer failed: " + e.Message); }
+        }
+
+        /// <summary>Client: the host's answer to our ask.</summary>
+        private void OnAnswer(int askId, byte result, float world, float moved)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (!_jumpPending && askId == _answerFor && askId != 0 && now < _answerUntil)
+            {
+                _answerFor = 0;
+                if (result == AnsMoved && moved >= AnnounceFrom) Hud(JobSync.OwnLine(_askKind, _askMin, moved));
+                CoopMod.Log($"Job time: the host's answer came after its clock: {(result == AnsMoved ? $"moved {moved:0} game min" : "answer " + result)}");
+                return;
+            }
+            if (!_jumpPending || askId != _askId) { CoopMod.Log($"Job time: an answer to an older ask ({askId}, {result}) came late; ignored"); return; }
+            _answerFor = 0;
+            switch (result)
+            {
+                case AnsMoved:
+                case AnsAlready:
+                    // the world's clock is (at least) there now: take it as the host's clock until its next word
+                    float heard = _hostAt > 0f ? _hostHours + (now - _hostAt) * Rate() : world;
+                    if (world > heard) { _hostHours = world; _hostAt = now; _sharedHours = world; }
+                    _jumpPending = false;
+                    if (result == AnsMoved)
+                    {
+                        JumpsDone++;
+                        Last = $"the host moved the world's clock on {moved:0} game min (job of {_askMin:0} game min)";
+                        if (moved >= AnnounceFrom) Hud(JobSync.OwnLine(_askKind, _askMin, moved));
+                    }
+                    else { Already++; Last = $"job of {_askMin:0} game min: the world's clock was already past it"; }
+                    CoopMod.Log("Job time: " + Last);
+                    break;
+                case AnsQueued:
+                    _jumpDeadline = now + QueuedWait;
+                    Last = "the host is loading: it moves the world's clock as soon as it is back";
+                    CoopMod.Log("Job time: " + Last);
+                    break;
+                default:
+                    _jumpPending = false; JumpsRefused++;
+                    Last = result == AnsTooFar ? "the host did not believe a job that long: this game follows the host's clock again"
+                                               : "the host is not in the shared world: this game follows the host's clock again (the job's time is not counted for the world)";
+                    CoopMod.Log("Job time: " + Last);
+                    break;
+            }
+        }
+
+        /// <summary>Host: tell everybody whose job moved the clock, what it was and by how much.</summary>
+        private void Announce(byte who, string name, float mins, byte kind, float jobMin)
+        {
+            if (_net.Mode != NetMode.Host) return;
+            var w = _net.Begin(Msg.TimeJumped);
+            w.Put(who); w.Put(name ?? "?"); w.Put(mins);
+            w.Put(kind); w.Put(jobMin); // since 0.15 (read only if present)
+            _net.Send(w, DeliveryMethod.ReliableOrdered);
+        }
+
+        // ---------------- helpers ----------------
+        /// <summary>Move this game's clock by `delta` hours the way the time sync does (elapsed hours, day, time of day).</summary>
+        private void SetClock(UniStormWeatherSystem uni, TimeOfDay tod, float delta, float now)
+        {
+            float h = uni.GetElapsedHours(), norm = 0f; int day = 0;
+            try { norm = tod != null ? tod.GetNormalizedTime() : uni.m_NormalizedTime; } catch { try { norm = uni.m_NormalizedTime; } catch { } }
+            try { day = uni.GetDayNumber(); } catch { }
+            Shift(ref norm, ref day, delta);
+            uni.SetElapsedHours(h + delta);
+            if (uni.GetDayNumber() != day) uni.SetDayNumber(day);
+            if (tod != null) tod.SetNormalizedTime(norm, true); else uni.SetNormalizedTime(norm, true);
+            _prevLocal = -1f; _resetPrev = true; _lastSetAt = now; // that change is no job of ours
+            Trace(FormattableString.Invariant($"this game's clock moved by {delta * 60f:0.0} min"));
+        }
+
+        /// <summary>Time of day and day number `deltaHours` later (or earlier).</summary>
+        private static void Shift(ref float norm, ref int day, float deltaHours)
+        {
+            norm += deltaHours / 24f;
+            int guard = 0;
+            while (norm >= 1f && guard++ < 1000) { norm -= 1f; day++; }
+            while (norm < 0f && guard++ < 1000) { norm += 1f; day--; }
+        }
+
+        private string NameOf(byte id) => _net.Remotes.TryGetValue(id, out var ri) && !string.IsNullOrEmpty(ri.Name) ? ri.Name : L.T($"Oyuncu {id}", $"Player {id}");
+
+        private static void Hud(string s)
+        {
+            CoopMod.Log("HUD: " + s);
+            try { if (WorldSync.InGame()) HUDMessage.AddMessage(s, 5f, false, true); } catch { }
+        }
+
+        /// <summary>F8 (or the harness): stop a wait. Since 0.14.4 nobody waits, so this only answers "nothing to stop".</summary>
         internal bool Abort()
         {
             if (!Busy) return false;
             Aborted++;
-            EndBusy("F8: not waited out");
-            if (_net.Mode == NetMode.Client) { _allowSnap = true; _waitForSync = true; }
-            else _sharedHours = GameManager.GetUniStorm().GetElapsedHours(); // the host's clock is the world's again (the friends jump with it)
+            Busy = false; LeftSeconds = 0f;
+            Last = "wait over: F8";
+            CoopMod.Log("Job time: " + Last);
             return true;
         }
 
-        private static void Hud(string s) { try { HUDMessage.AddMessage(s, 5f, false, true); } catch { } }
+        /// <summary>
+        /// Test harness: a job of `minutes` game minutes has just ended, the way a real one leaves things (this game's
+        /// clock ahead of the world's by its time), counted through the same path as a real job. Null = done, else why not.
+        /// </summary>
+        internal string Simulate(float minutes, byte kind)
+        {
+            if (!Active()) return "not playing together in the shared world right now";
+            if (_jobOn || _accel) return "a job is running";
+            if (_jumpPending) return "an earlier job is still waiting for the host's answer";
+            if (minutes < 1f || minutes > LongestJob * 60f) return "minutes must be 1.." + (LongestJob * 60f).ToString("0");
+            var uni = GameManager.GetUniStorm(); var tod = GameManager.GetTimeOfDayComponent();
+            if (uni == null) return "no clock";
+            float now = Time.realtimeSinceStartup, local = uni.GetElapsedHours();
+            float world = _sharedHours >= 0f ? _sharedHours : local;
+            float target = world + minutes / 60f;
+            Simulated++;
+            try { JobSync.OnJobStart(); JobSync.Kind = kind; } catch { }
+            SetClock(uni, tod, target - local, now);
+            try { JobSync.OnJobEnd(kind, minutes, true); } catch { }
+            LastJobMin = minutes;
+            if (_net.Mode == NetMode.Host) HostFinish(target, minutes, kind, uni, tod, now);
+            else ClientAsk(target, minutes, kind, uni, tod, now);
+            return null;
+        }
 
         internal void WriteState(System.Text.StringBuilder sb)
         {
             bool on = false; try { on = _on(); } catch { }
             sb.Append("work_setting: ").Append(on ? "on" : "off").Append(" active=").Append(Active()).Append('\n');
             sb.Append("work_rate: ").Append(FormattableString.Invariant($"{RatePerSecond * 60f:0.000} game min per real s (day {(RatePerSecond > 0 ? 24f / RatePerSecond / 60f : 0):0.0} real min)")).Append('\n');
-            float ahead = 0f; try { ahead = (GameManager.GetUniStorm().GetElapsedHours() - _sharedHours) * 60f; } catch { }
-            sb.Append("work_now: ").Append(FormattableString.Invariant($"accel={_accel} busy={Busy} ahead_min={ahead:0.0} left_s={LeftSeconds:0}")).Append('\n');
-            sb.Append("work_counts: ").Append($"jobs={Jobs} waited={Waited} aborted={Aborted} last_job_min={LastAheadMin:0}").Append('\n');
+            float local = -1f; try { local = GameManager.GetUniStorm().GetElapsedHours(); } catch { }
+            float ahead = local >= 0f && _sharedHours >= 0f ? (local - _sharedHours) * 60f : 0f;
+            sb.Append("work_now: ").Append(FormattableString.Invariant($"accel={_accel} job={_jobOn} busy={Busy} jump_pending={_jumpPending} ahead_min={ahead:0.0}")).Append('\n');
+            sb.Append("work_clock: ").Append(FormattableString.Invariant($"local={local:0.0000} world={_sharedHours:0.0000} host_heard={_hostHours:0.0000} ({(_hostAt > 0f ? Time.realtimeSinceStartup - _hostAt : -1f):0.0} s ago) scale_max={_maxScale:0.0000}")).Append('\n');
+            if (_jobOn) sb.Append("work_job: ").Append(FormattableString.Invariant($"base={_jobBase:0.0000} own_min={(_ownSum - _jobSum0) * 60.0:0.0} gain_min={JobGainMin():0.0} kind={JobSync.KindName(JobSync.Kind)}")).Append('\n');
+            if (_jumpPending) sb.Append("work_ask: ").Append(FormattableString.Invariant($"id={_askId} target={_jumpTarget:0.0000} job_min={_askMin:0} waiting {Time.realtimeSinceStartup - _jumpAskedAt:0.0} s")).Append('\n');
+            if (_queue.Count > 0) sb.Append("work_queue: ").Append(_queue.Count).Append(" friend job(s) wait for this game to be back in the world\n");
+            sb.Append("work_counts: ").Append($"jobs={Jobs} jumps={Jumps} asked={JumpsAsked} done={JumpsDone} refused={JumpsRefused} already={Already} queued={QueuedAsks} short={Short} simulated={Simulated} set_by_sync={SetBySync} last_job_min={LastJobMin:0} last_jump_min={LastJumpMin:0}").Append('\n');
             sb.Append("work_last: ").Append(Last).Append('\n');
             foreach (var t in _trace) sb.Append("work_trace: ").Append(t).Append('\n');
-        }
-    }
-
-    /// <summary>Applied by hand (WorkTime.ApplyPatches).</summary>
-    internal static class WorkTimePatches
-    {
-        public static void LaunchPrefix(ref float __1, float __2)
-        {
-            try
-            {
-                var w = WorkTime.Instance; if (w == null) return;
-                float s = w.StretchSeconds(__2, __1);
-                if (s <= 0f) return;
-                w.Note("progress bar", __1, s);
-                __1 = s;
-            }
-            catch { }
-        }
-
-        public static void BreakDownPrefix() { WorkTime.InBreakDown = true; }
-        public static void BreakDownPostfix() { WorkTime.InBreakDown = false; }
-
-        /// <summary>Breaking things down sets its bar's length itself and then speeds the clock up: stretch both together.</summary>
-        public static void AcceleratePrefix(ref float __0, float __1)
-        {
-            if (!WorkTime.InBreakDown) return;
-            try
-            {
-                var w = WorkTime.Instance; if (w == null) return;
-                float s = w.StretchSeconds(__1 * 60f, __0);
-                if (s <= 0f) return;
-                try { var p = InterfaceManager.GetPanel<Panel_BreakDown>(); if (p != null) p.m_SecondsToBreakDown = s; } catch { }
-                w.Note("breaking down", __0, s);
-                __0 = s;
-            }
-            catch { }
         }
     }
 }

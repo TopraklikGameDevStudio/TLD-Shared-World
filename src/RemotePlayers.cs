@@ -41,11 +41,16 @@ namespace TLDCoop
             public byte Downed; // 0 up, 1 on the ground (waiting to be lifted)
             public ushort DownedLeft; // seconds they still have, as of their last state
             public sbyte Pitch; // where they look, degrees, down is positive
+            public byte Activity, ActivityArg; // what they are doing (ActivityKind, 0.15) and what with (see Activity.cs)
+            public float ActivitySince;        // when that began (real time)
+            public float Limp;                 // 0 to 1: how much their walk favours a hurt leg (set by another module)
+            public int ActLogs; public float ActLogFrom; public bool ActLogQuiet; // so a friend who keeps aiming on and off does not fill the log
             public readonly LightSync.Carried Carried = new();
             public bool HasState;
             public float LastSeen;
             public int MoveErrors;
             public bool Preview;        // the test figure: not a player, never counted as one
+            public float Bob;           // the capsule's small hop for a one-off movement (1 = just started)
         }
 
         private readonly Dictionary<byte, Avatar> _avatars = new();
@@ -123,6 +128,35 @@ namespace TLDCoop
             return list;
         }
 
+        /// <summary>The right hand of a friend's human figure while it is drawn here (null otherwise), for the item they hold.</summary>
+        internal Transform HandOf(byte id, out Transform root, out byte light, out bool lying)
+        {
+            root = null; light = 0; lying = false;
+            if (!_avatars.TryGetValue(id, out var a) || a.Fig == null || a.Root == null || !a.Root.activeSelf) return null;
+            // (lying also covers hands busy with the work: whoever shows the item hides it then)
+            root = a.Root.transform; light = a.Light; lying = a.Downed != 0 || a.Sleep == 1 || HandsBusy(ShownActivity(a));
+            return a.Fig.Hand;
+        }
+
+        /// <summary>The root of a friend's drawn body (it stands on the ground at their feet, facing their way) while it is drawn here; else null.</summary>
+        internal Transform RootOf(byte id)
+        {
+            // a real player first; the test figure answers to its own id when no player has it
+            if (!_avatars.TryGetValue(id, out var a) || a.Root == null) a = id == PreviewId ? _preview : null;
+            if (a == null || a.Root == null) return null;
+            try { return a.Root.activeSelf ? a.Root.transform : null; } catch { return null; }
+        }
+
+        /// <summary>A friend's human figure while it is drawn here (null for the capsule, or when not drawn).</summary>
+        internal Figure FigureOf(byte id)
+        {
+            if (!_avatars.TryGetValue(id, out var a) || a.Fig == null || a.Root == null) return null;
+            try { return a.Root.activeSelf ? a.Fig : null; } catch { return null; }
+        }
+
+        /// <summary>The ids of every other player this game knows about.</summary>
+        internal List<byte> Ids() => new List<byte>(_avatars.Keys);
+
         public bool TryGetState(byte id, out string scene, out Vector3 pos)
         {
             scene = null; pos = default;
@@ -156,9 +190,11 @@ namespace TLDCoop
             foreach (var id in new List<byte>(_avatars.Keys)) Remove(id);
         }
 
-        public void ApplyState(byte id, string scene, float x, float y, float z, float yaw, bool crouch, byte light = 0, bool away = false, byte sleep = 0, byte downed = 0, ushort downedLeft = 0, sbyte pitch = 0)
+        public void ApplyState(byte id, string scene, float x, float y, float z, float yaw, bool crouch, byte light = 0, bool away = false, byte sleep = 0, byte downed = 0, ushort downedLeft = 0, sbyte pitch = 0,
+                               byte activity = 0, byte activityArg = 0)
         {
             if (!_avatars.TryGetValue(id, out var a)) { Add(id); a = _avatars[id]; }
+            if (activity != a.Activity || activityArg != a.ActivityArg) ActivityChanged(a, activity, activityArg);
             bool teleport = !a.HasState || a.Scene != scene;
             a.Scene = scene;
             a.Target = new Vector3(x, y, z);
@@ -185,6 +221,67 @@ namespace TLDCoop
             a.LastSeen = Time.realtimeSinceStartup;
             if (teleport && a.Root != null) { a.Root.transform.position = a.Target; a.Fig?.Teleported(); }
         }
+
+        /// <summary>A friend began doing something else: kept, and said in the log once per change (not when only the arg of the same work changes).</summary>
+        private static void ActivityChanged(Avatar a, byte kind, byte arg)
+        {
+            bool newKind = kind != a.Activity;
+            a.Activity = kind; a.ActivityArg = arg;
+            if (!newKind) return;
+            float now = Time.realtimeSinceStartup;
+            a.ActivitySince = now;
+            if (now - a.ActLogFrom > 60f) { a.ActLogFrom = now; a.ActLogs = 0; a.ActLogQuiet = false; }
+            if (++a.ActLogs <= 12) CoopMod.Log($"Player {a.Id} activity -> {Activity.Name(kind)}/{arg}");
+            else if (!a.ActLogQuiet) { a.ActLogQuiet = true; CoopMod.Log($"Player {a.Id} changes what they do very often: further changes this minute are not logged"); }
+        }
+
+        /// <summary>
+        /// What a friend is doing as last heard (an ActivityKind number; 0 = nothing, unknown, or not heard from for 5 s:
+        /// a game that has frozen or left must not leave a struggle or a job hanging on its figure).
+        /// </summary>
+        internal byte ActivityOf(byte id, out byte arg)
+        {
+            arg = 0;
+            if (!_avatars.TryGetValue(id, out var a) || !a.HasState || Time.realtimeSinceStartup - a.LastSeen > 5f) return 0;
+            arg = a.ActivityArg;
+            return a.Activity;
+        }
+
+        /// <summary>A one-off movement (FigureEvents.Recoil ... Nod) on a friend's figure, if it is drawn here. False if not.</summary>
+        internal bool Pulse(byte id, byte kind)
+        {
+            if (!_avatars.TryGetValue(id, out var a)) return false;
+            return PulseOn(a, kind);
+        }
+
+        private static bool PulseOn(Avatar a, byte kind)
+        {
+            try
+            {
+                if (a.Root == null || !a.Root.activeSelf) return false;
+                if (a.Fig != null) { a.Fig.Pulse(kind); return true; }
+                if (a.Body != null) { a.Bob = 1f; return true; }    // the capsule: a small hop is all it can do
+            }
+            catch (Exception e) { FigureError("a one-off movement", e); }
+            return false;
+        }
+
+        /// <summary>
+        /// How much a friend's walk favours a hurt leg, 0 (not at all) to 1 (a strong limp); for the module that knows
+        /// their afflictions (a sprained ankle). It glides in and out; set it again whenever it changes.
+        /// </summary>
+        internal void SetGaitModifier(byte id, float limp01)
+        {
+            if (float.IsNaN(limp01)) limp01 = 0f;
+            if (!_avatars.TryGetValue(id, out var a)) return;   // (every player who joined has one; one who left needs none)
+            a.Limp = limp01 < 0f ? 0f : limp01 > 1f ? 1f : limp01;
+        }
+
+        /// <summary>
+        /// Are the hands busy with the work (so a held item makes no sense in them)? Only aiming (the weapon is what is
+        /// held) and waving keep the item; a light stays lit whatever the hands do.
+        /// </summary>
+        internal static bool HandsBusy(byte activity) => activity != 0 && activity != (byte)ActivityKind.Aim && activity != (byte)ActivityKind.Wave;
 
         public void Update(string localScene)
         {
@@ -231,7 +328,9 @@ namespace TLDCoop
             {
                 if (jumped) a.Fig.Teleported(); // put somewhere else: that was not a stride
                 var pos = t.position; float yaw = t.eulerAngles.y;
-                a.Fig.Animate(dt, pos.x, pos.z, yaw, a.Crouch, a.Downed != 0, a.Sleep, a.Light != LightSync.None, a.Pitch);
+                bool holds = a.Light != LightSync.None;
+                try { holds = holds || HeldItems.Holding(a.Id); } catch { }
+                a.Fig.Animate(dt, pos.x, pos.z, yaw, a.Crouch, a.Downed != 0, a.Sleep, holds, a.Pitch, ShownActivity(a), a.ActivityArg, a.Limp);
 
                 // the carried light sits in the raised right hand (it used to hang at a fixed spot in front of the capsule)
                 a.Carried.Set(t, a.Light);
@@ -270,18 +369,44 @@ namespace TLDCoop
         // ---------------- the old capsule (setting "Figur" off, or the figure could not be built) ----------------
         private static void Capsule(Avatar a, float dt)
         {
-            // crouch: squash the body a bit
+            // crouch, or work done low (kneeling, squatting, sitting: 0.15): squash the body a bit
+            byte act = ShownActivity(a);
+            bool low = a.Crouch || IsLow(act);
             var s = a.Body.localScale;
-            float wantY = a.Crouch ? 0.55f : 0.85f;
+            float wantY = low ? 0.55f : 0.85f;
             s.y = Mathf.Lerp(s.y, wantY, 1f - Mathf.Exp(-10f * dt));
             a.Body.localScale = s;
-            a.Body.localPosition = new Vector3(0f, s.y, 0f);
-            // on the ground: the body lies flat, so a downed friend can be told from a standing one at a glance
-            bool lying = a.Downed != 0;
-            a.Body.localRotation = Quaternion.Slerp(a.Body.localRotation, lying ? Quaternion.Euler(90f, 0f, 0f) : Quaternion.identity, 1f - Mathf.Exp(-8f * dt));
-            if (lying) a.Body.localPosition = new Vector3(0f, 0.25f, 0f);
+            // a one-off movement: a small hop (all the capsule can show)
+            float hop = 0f;
+            if (a.Bob > 0f) { a.Bob = Mathf.Max(0f, a.Bob - dt / 0.35f); hop = 0.08f * Mathf.Sin(a.Bob * Mathf.PI); }
+            a.Body.localPosition = new Vector3(0f, s.y + hop, 0f);
+            // on the ground: the body lies flat, so a downed friend can be told from a standing one at a glance; in a
+            // struggle it is thrown on its back (the other way)
+            bool lying = a.Downed != 0, fight = !lying && act == (byte)ActivityKind.Struggle;
+            var want = lying ? Quaternion.Euler(90f, 0f, 0f) : fight ? Quaternion.Euler(-80f, 0f, 0f) : Quaternion.identity;
+            a.Body.localRotation = Quaternion.Slerp(a.Body.localRotation, want, 1f - Mathf.Exp(-8f * dt));
+            if (lying || fight) a.Body.localPosition = new Vector3(0f, 0.25f, 0f);
             a.Carried.Set(a.Root.transform, a.Light);
             a.Carried.Tick();
+        }
+
+        /// <summary>Work done low to the ground (the figure kneels, squats or sits for it).</summary>
+        private static bool IsLow(byte act) => act switch
+        {
+            (byte)ActivityKind.Harvest or (byte)ActivityKind.Repair or (byte)ActivityKind.Read or (byte)ActivityKind.FeedFire
+                or (byte)ActivityKind.StartFire or (byte)ActivityKind.Fish or (byte)ActivityKind.Build or (byte)ActivityKind.Revive => true,
+            _ => false,
+        };
+
+        /// <summary>
+        /// The activity the figure shows: none while downed or asleep (the body lies), and none for a friend not heard
+        /// from for a while (their game may have frozen in the middle of something).
+        /// </summary>
+        private static byte ShownActivity(Avatar a)
+        {
+            if (a.Downed != 0 || a.Sleep == 1 || !a.HasState) return 0;
+            if (!a.Preview && Time.realtimeSinceStartup - a.LastSeen > 5f) return 0;
+            return a.Activity;
         }
 
         private static string PoseOf(Avatar a)
@@ -293,7 +418,10 @@ namespace TLDCoop
             else if (a.Sleep == 2) p = "sit";
             else if (a.Crouch) p = v > 0.3f ? "crouch-walk" : "crouch";
             else p = v > 3.2f ? "run" : v > 0.3f ? "walk" : "stand";
-            return a.Light != LightSync.None ? p + "+light" : p;
+            if (a.Light != LightSync.None) p += "+light";
+            byte act = ShownActivity(a);
+            if (act != 0) p += "+" + Activity.Name(act) + "/" + a.ActivityArg;
+            return p;
         }
 
         private static void FigureError(string where, Exception e)
@@ -414,6 +542,8 @@ namespace TLDCoop
         private float _pvYaw, _pvDist, _pvAt, _pvDir = 1f;
         private string _pvPose = "stand";
         private byte _pvLight;
+        private byte _pvAct, _pvArg;     // the activity the preview shows (0.15; kept when the pose changes: aiming while walking)
+        private float _pvLimp;
 
         internal bool PreviewOn => _preview != null;
 
@@ -543,10 +673,45 @@ namespace TLDCoop
 
         internal bool PreviewOff()
         {
+            _pvAct = 0; _pvArg = 0; _pvLimp = 0f;
             if (_preview == null) return false;
             Scrap(_preview);
             _preview = null;
             return true;
+        }
+
+        /// <summary>The preview figure does this activity (ActivityKind number, 0 = nothing) with this arg. Null = done, else why not.</summary>
+        internal string PreviewActivity(byte kind, byte arg)
+        {
+            if (_preview == null) return "no preview figure (use: figure show)";
+            _pvAct = kind; _pvArg = arg;
+            return null;
+        }
+
+        /// <summary>A limp (0 to 1) on the preview figure (try it with: figure pose walk).</summary>
+        internal string PreviewLimp(float limp)
+        {
+            if (_preview == null) return "no preview figure (use: figure show)";
+            _pvLimp = limp < 0f ? 0f : limp > 1f ? 1f : limp;
+            return null;
+        }
+
+        /// <summary>A one-off movement on the preview figure, or (with no preview) on every friend's figure drawn here. How many moved.</summary>
+        internal int PulsePreviewOrAll(byte kind, out string who)
+        {
+            if (_preview != null) { who = "the preview figure"; return PulseOn(_preview, kind) ? 1 : 0; }
+            int n = 0; string ids = "";
+            foreach (var a in _avatars.Values) if (PulseOn(a, kind)) { n++; ids += (ids.Length > 0 ? "," : "") + a.Id; }
+            who = n > 0 ? "friend(s) " + ids : "nobody";
+            return n;
+        }
+
+        /// <summary>For the state dump and the tests: what a friend's figure shows of their activity ("-" = no figure).</summary>
+        internal string ActivityTextOf(byte id)
+        {
+            if (!_avatars.TryGetValue(id, out var a)) return "-";
+            string fig = a.Fig != null ? a.Fig.PoseText : a.Body != null ? "capsule" : "not drawn";
+            return FormattableString.Invariant($"{Activity.Name(a.Activity)}/{a.ActivityArg} shown={Activity.Name(ShownActivity(a))} limp={a.Limp:0.00} [{fig}]");
         }
 
         /// <summary>For the state dump: off, or what the preview shows.</summary>
@@ -555,7 +720,8 @@ namespace TLDCoop
             var a = _preview;
             if (a == null) return "off";
             string what = a.Fig != null ? $"figure parts={a.Fig.Parts} colors={a.Fig.ColourSet} kind={(a.Fig.Skinned ? "skinned" : "primitives")} {a.Fig.LookText} [{a.Fig.BodyText}]" : a.Root != null ? "capsule (the figure could not be built)" : "not drawn yet";
-            return FormattableString.Invariant($"on id={a.Id} asked={_pvPose}{(_pvLight != 0 ? "+light" : "")} pose={PoseOf(a)} speed={(a.Fig != null ? a.Fig.Speed : 0f):0.00} pitch={a.Pitch} dist={_pvDist:0.0} pos={a.Target.x:0.00},{a.Target.y:0.00},{a.Target.z:0.00} {what}");
+            string act = _pvAct != 0 ? $" act={Activity.Name(_pvAct)}/{_pvArg} layers={(a.Fig != null ? a.Fig.PoseText : "-")}" : "";
+            return FormattableString.Invariant($"on id={a.Id} asked={_pvPose}{(_pvLight != 0 ? "+light" : "")} pose={PoseOf(a)} speed={(a.Fig != null ? a.Fig.Speed : 0f):0.00} pitch={a.Pitch} dist={_pvDist:0.0} pos={a.Target.x:0.00},{a.Target.y:0.00},{a.Target.z:0.00}{act}{(_pvLimp > 0f ? $" limp={_pvLimp:0.00}" : "")} {what}");
         }
 
         private void DrivePreview(string localScene, float dt)
@@ -564,7 +730,10 @@ namespace TLDCoop
             if (!string.IsNullOrEmpty(localScene)) a.Scene = localScene;
             a.HasState = true; a.LastSeen = Time.realtimeSinceStartup;
             a.Crouch = false; a.Sleep = 0; a.Downed = 0; a.Pitch = 0; a.Light = _pvLight;
+            a.Activity = _pvAct; a.ActivityArg = _pvArg; a.Limp = _pvLimp;
             var pos = _pvBase; float yaw = _pvYaw;
+            // work is seen best a little from the side (the hands are in front of the body); a wave faces the player
+            if (_pvAct != 0 && _pvAct != (byte)ActivityKind.Wave) yaw = _pvYaw + 55f;
             switch (_pvPose)
             {
                 case "walk": case "run": case "sneak":

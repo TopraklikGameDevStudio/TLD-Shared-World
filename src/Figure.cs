@@ -14,7 +14,9 @@ namespace TLDCoop
     ///
     /// How a pose is made: a handful of weights (crouch, sit, on the back, on the side, light, gait) glide towards
     /// what the player is doing, and the joint angles are worked out from those weights every frame. Nothing is ever
-    /// switched from one frame to the next, so nothing pops.
+    /// switched from one frame to the next, so nothing pops. Since 0.15 the numbers are worked out in FigurePose.cs
+    /// (plain maths, no Unity): it also lays what the player is doing over the body (harvesting, aiming, reading ...,
+    /// see ActivityKind) and plays short pulses (a gun's kick, a flinch, a wave, a nod); this class turns the joints.
     ///
     /// Axes as Unity has them: x right, y up, z forward. A limb hangs down from its joint; turning the joint about x
     /// by a negative angle swings the limb forward. The shapes hang under the joints and carry their own size, the
@@ -96,18 +98,19 @@ namespace TLDCoop
         private readonly bool[] _tinted = new bool[Colours];
         private readonly Color[] _tint = new Color[Colours];
 
-        // ---- what the figure is doing ----
-        private float _wCrouch, _wSit, _wBack, _wSide, _wLight, _pitch;
-        private float _speed, _fwd, _phase;
-        private float _lx, _lz; private bool _hasLast;
+        // ---- what the figure is doing: worked out by FigurePose (plain numbers), turned into joint turns here ----
+        private readonly FigurePose _pose = new(UnityEngine.Random.value * 50f);
+        private readonly PoseRot[] _turns = new PoseRot[16];
         private float _packShown = -1f;
-        private readonly float _seed = UnityEngine.Random.value * 50f;
-        private float _clock;
+        /// <summary>One-off movements played on any figure (for the state dump).</summary>
+        internal static int PulsesPlayed;
 
         /// <summary>Metres per second the figure is really moving at (smoothed), from where it was drawn frame to frame.</summary>
-        internal float Speed => _speed;
+        internal float Speed => _pose.Speed;
         /// <summary>Where the head looks, degrees, down is positive (smoothed).</summary>
-        internal float LookPitch => _pitch;
+        internal float LookPitch => _pose.LookPitch;
+        /// <summary>For the state dump: the activity layers ("kind/arg@weight") and the pulses running.</summary>
+        internal string PoseText => _pose.LayerText + " pulses=" + _pose.PulseText;
 
         // =====================================================================================
         // building
@@ -462,147 +465,37 @@ namespace TLDCoop
         }
 
         // =====================================================================================
-        // posing
+        // posing (the numbers: FigurePose.cs)
         // =====================================================================================
-        // One pose = these numbers (angles in degrees). "Pitch" of a limb is forward, "roll" is out to its own side.
-        private const int HY = 0,      // height of the hips above the ground when the pose fixes it
-                          HF = 1,      // 1 = the pose fixes the hips' height, 0 = the hips sit wherever the legs put them
-                          HZ = 2,      // hips forward (+) or back (-) of the feet
-                          BP = 3, BR = 4,          // whole body tipped over: backwards (-), onto its left side (+)
-                          SP = 5,                  // upper body leaning forward
-                          HP = 6, HR = 7,          // head: nod down (+), tilt to the left shoulder (+)
-                          ALP = 8, ALR = 9, ALE = 10, ARP = 11, ARR = 12, ARE = 13,   // arms: pitch, roll, elbow bend
-                          LLP = 14, LLR = 15, LLK = 16, LRP = 17, LRR = 18, LRK = 19, // legs: pitch, roll, knee bend
-                          FLAT = 20,   // 1 = the feet are kept flat on the ground
-                          N = 21;
-
-        private static readonly float[] StandP  = { StandHips, 0f,  0f,     0f,  0f,  2f,   0f,  0f,   3f,  7f, 12f,   3f,   7f, 12f,    0f, 2.5f,   2f,    0f, 2.5f,   2f, 1f };
-        // (an arm's pitch is measured from the body it hangs on: with the back leaning forward by 38 it takes 38 to hang straight down)
-        private static readonly float[] CrouchP = { StandHips, 0f, -0.14f,  0f,  0f, 38f, -24f,  0f,  46f,  8f, 50f,  46f,   8f, 50f,   74f,   5f, 122f,   74f,   5f, 122f, 1f };
-        // on the ground with the knees up and the forearms on the knees (these leg angles put the seat on the ground by themselves)
-        private static readonly float[] SitP    = { 0.13f,     0f, -0.28f,  0f,  0f, 20f,  -8f,  0f,  55f, -5f, 55f,  55f,  -5f, 55f,  112f,   4f,  49f,  112f,   4f,  49f, 1f };
-        // asleep: flat on the back, arms along the body
-        private static readonly float[] BackP   = { 0.16f,     1f,  0f,   -90f,  0f,  0f,  -4f,  0f, -10f,  9f,  4f, -10f,   9f,  4f,   -2f,   5f,   2f,   -2f,   5f,   2f, 0f };
-        // downed: on the left side, rolled a little towards the back, knees drawn up, the upper arm fallen across the chest
-        private static readonly float[] SideP   = { 0.235f,    1f,  0f,   -10f, 90f,  6f,   8f, 42f,  62f,  2f, 48f,  40f, -62f, 42f,   24f,  10f,  38f,   52f, -24f,  72f, 0f };
-
-        private readonly float[] _p = new float[N];
-
         /// <summary>Forget where the figure was: it has been put somewhere else, that was not a stride.</summary>
-        internal void Teleported() { _hasLast = false; }
+        internal void Teleported() { _pose.Teleported(); }
+
+        /// <summary>Play a one-off movement on top of whatever the figure does (FigureEvents.Recoil ... Nod).</summary>
+        internal void Pulse(byte kind) { _pose.Pulse(kind); PulsesPlayed++; }
 
         /// <summary>
         /// One frame. x, z: where the figure's root is drawn now; yaw: the way it faces; the rest is what the other
-        /// player is doing. dt is real time, so the figure keeps moving while the game clock is paused or fast.
+        /// player is doing (activity: an ActivityKind number with its arg; limp 0 to 1). dt is real time, so the figure
+        /// keeps moving while the game clock is paused or fast.
         /// </summary>
-        internal void Animate(float dt, float x, float z, float yaw, bool crouch, bool downed, byte sleep, bool light, float lookPitch)
+        internal void Animate(float dt, float x, float z, float yaw, bool crouch, bool downed, byte sleep, bool light, float lookPitch,
+                              byte activity = 0, byte arg = 0, float limp = 0f)
         {
-            if (dt < 0.0005f) dt = 0.0005f;
-            if (dt > 0.1f) dt = 0.1f;
-            _clock += dt;
-
-            // ---- how fast is it really going (the legs follow what the eye sees, not what was sent) ----
-            if (!_hasLast) { _lx = x; _lz = z; _hasLast = true; }
-            float dx = x - _lx, dz = z - _lz; _lx = x; _lz = z;
-            float inst = MathF.Sqrt(dx * dx + dz * dz) / dt;
-            float yr = yaw * Deg;
-            float instFwd = (dx * MathF.Sin(yr) + dz * MathF.Cos(yr)) / dt;
-            if (inst > 12f) { inst = 0f; instFwd = 0f; } // a jump of the position, not a stride
-            float k = 1f - MathF.Exp(-dt / 0.18f);
-            _speed += (inst - _speed) * k;
-            _fwd += (instFwd - _fwd) * k;
-
-            // ---- glide towards what the player is doing ----
-            bool lying = downed || sleep == 1, sitting = !downed && sleep == 2;
-            Glide(ref _wSide, downed ? 1f : 0f, 3.5f, dt);
-            Glide(ref _wBack, !downed && sleep == 1 ? 1f : 0f, 3f, dt);
-            Glide(ref _wSit, sitting ? 1f : 0f, 3.5f, dt);
-            Glide(ref _wCrouch, crouch && !lying && !sitting ? 1f : 0f, 7f, dt);
-            Glide(ref _wLight, light ? 1f : 0f, 6f, dt);
-            _pitch += (Clamp(lookPitch, -80f, 80f) - _pitch) * (1f - MathF.Exp(-10f * dt));
-
-            float wC = Ease(_wCrouch), wSit = Ease(_wSit), wBack = Ease(_wBack), wSide = Ease(_wSide), wL = Ease(_wLight);
-            float up = (1f - wSit) * (1f - wBack) * (1f - wSide);   // how much it is on its feet
-            float lie = MathF.Max(wBack, wSide);
-
-            var p = _p;
-            for (int i = 0; i < N; i++)
-            {
-                float v = StandP[i];
-                v += (CrouchP[i] - v) * wC;
-                v += (SitP[i] - v) * wSit;
-                v += (BackP[i] - v) * wBack;
-                v += (SideP[i] - v) * wSide;
-                p[i] = v;
-            }
-
-            // ---- walking and running ----
-            float gait = Ease(Clamp((_speed - 0.15f) / 0.45f, 0f, 1f)) * up;
-            float run = Ease(Clamp((_speed - 2.6f) / 1.6f, 0f, 1f));
-            float slow = Clamp(_speed / 1.6f, 0f, 1f);
-            float swing = Lerp(Lerp(14f, 24f, slow), 34f, run);                 // how far a thigh swings
-            float step = 2f * (Thigh + Shin) * MathF.Sin(swing * Deg) * Lerp(1.15f, 1.45f, run); // metres per step (a running step has air in it)
-            // the stride follows the distance covered: faster means longer steps and a quicker beat, and walking
-            // backwards runs the same steps the other way round
-            float dir = _fwd < -0.25f && -_fwd > 0.5f * _speed ? -1f : 1f;
-            _phase += dir * _speed / (2f * step) * 6.2831853f * dt;
-            if (_phase > 6.2831853f) _phase -= 6.2831853f; else if (_phase < 0f) _phase += 6.2831853f;
-            float s = MathF.Sin(_phase), c = MathF.Cos(_phase);
-            float low = Lerp(1f, 0.6f, wC);                                      // crouched: shorter, flatter steps
-            float A = swing * low, K = Lerp(46f, 82f, run) * Lerp(1f, 0.55f, wC), B = Lerp(Lerp(10f, 22f, slow), 36f, run) * low;
-            float swL = Ease(MathF.Max(0f, c)), swR = Ease(MathF.Max(0f, -c));   // which leg is in the air, coming forward
-            p[LLP] += gait * (A * s + 7f * run); p[LRP] += gait * (-A * s + 7f * run);
-            p[LLK] += gait * (K * swL + 5f); p[LRK] += gait * (K * swR + 5f);
-            p[ALP] += gait * -B * s; p[ARP] += gait * B * s;
-            p[ALE] += gait * (Lerp(6f, 62f, run) + 8f * MathF.Max(0f, -s)); p[ARE] += gait * (Lerp(6f, 62f, run) + 8f * MathF.Max(0f, s));
-            p[SP] += gait * Lerp(3f, 13f, run);
-            float twist = -gait * Lerp(4f, 9f, run) * s;                         // shoulders turn against the hips
-
-            // ---- standing still: breathing, shifting the weight, the head never quite still ----
-            float still = (1f - gait) * up;
-            float breath = MathF.Sin(_clock * 1.7f + _seed);
-            float sway = MathF.Sin(_clock * 0.69f + _seed * 2f);
-            p[SP] += 0.8f * breath * (still + wSit * (1f - lie)) + 0.7f * breath * wBack * (1f - wSide); // asleep: only the chest
-            p[ALR] += 0.5f * breath * still; p[ARR] += 0.5f * breath * still;
-            float lean = -1.2f * sway * still;
-            p[BR] += lean; p[LLR] += lean; p[LRR] -= lean;                       // the hips tip, the legs stay on their feet
-            float hipsX = 0.012f * sway * still;
-            float headYaw = 5f * MathF.Sin(_clock * 0.31f + _seed) * MathF.Sin(_clock * 0.17f + _seed * 3f) * still;
-
-            // ---- looking up and down: mostly the head, a little of the back ----
-            p[HP] += _pitch * 0.6f * (1f - lie);
-            p[SP] += _pitch * 0.2f * up;
-
-            // ---- a light in the right hand: forearm raised, held out in front, and that arm does not swing ----
-            float hold = wL * (1f - lie);
-            p[ARP] = Lerp(p[ARP], 42f + 0.9f * p[SP], hold); // (measured from the back: a leaning back takes the arm with it)
-            p[ARR] = Lerp(p[ARR], 4f, hold);
-            p[ARE] = Lerp(p[ARE], 72f, hold);
-
-            // ---- the hips sit where the longer-reaching leg puts them: that is the bob of a walk, and the drop of a crouch ----
-            float dropL = Thigh * MathF.Cos(p[LLP] * Deg) + Shin * MathF.Cos((p[LLP] - p[LLK]) * Deg);
-            float dropR = Thigh * MathF.Cos(p[LRP] * Deg) + Shin * MathF.Cos((p[LRP] - p[LRK]) * Deg);
-            float onLegs = HipSocket + FootH + MathF.Max(dropL, dropR);
-            // running has both feet off the ground between steps: the body does not drop all the way with the legs
-            onLegs += MathF.Max(0f, StandHips - 0.004f - onLegs) * 0.55f * run * gait * (1f - wC);
-            float hipsY = Lerp(onLegs, p[HY], Clamp(p[HF], 0f, 1f));
-            float flat = Clamp(p[FLAT], 0f, 1f);
-
-            _hips.localPosition = new Vector3(hipsX, hipsY, p[HZ]);
-            _hips.localRotation = Turn(p[BP], 0f, p[BR]);
-            _spine.localRotation = Turn(p[SP], twist, 0f);
-            _head.localRotation = Turn(p[HP], headYaw, p[HR]);
-            _shL.localRotation = Turn(-p[ALP], 0f, -p[ALR]); _elL.localRotation = Turn(-p[ALE], 0f, 0f);
-            _shR.localRotation = Turn(-p[ARP], 0f, p[ARR]); _elR.localRotation = Turn(-p[ARE], 0f, 0f);
-            _hipL.localRotation = Turn(-p[LLP], 0f, -p[LLR]); _knL.localRotation = Turn(p[LLK], 0f, 0f);
-            _hipR.localRotation = Turn(-p[LRP], 0f, p[LRR]); _knR.localRotation = Turn(p[LRK], 0f, 0f);
-            // a planted foot stays level whatever the leg above it does; the foot in the air lets its toes hang while
-            // it is still behind and lifts them as it comes forward to land on the heel
-            _anL.localRotation = Turn(flat * (p[LLP] - p[LLK]) - gait * 16f * swL * s, 0f, 0f);
-            _anR.localRotation = Turn(flat * (p[LRP] - p[LRK]) + gait * 16f * swR * s, 0f, 0f);
+            var pose = _pose;
+            pose.Step(dt, x, z, yaw, crouch, downed, sleep, light, lookPitch, activity, arg, limp);
+            pose.Locals(_turns);
+            var t = _turns;
+            _hips.localPosition = new Vector3(pose.HipsX, pose.HipsY, pose.P[FigurePose.HZ]);
+            _hips.localRotation = Q(t[0]);
+            _spine.localRotation = Q(t[1]);
+            _head.localRotation = Q(t[2]);
+            _shL.localRotation = Q(t[4]); _elL.localRotation = Q(t[5]);
+            _shR.localRotation = Q(t[7]); _elR.localRotation = Q(t[8]);
+            _hipL.localRotation = Q(t[10]); _knL.localRotation = Q(t[11]); _anL.localRotation = Q(t[12]);
+            _hipR.localRotation = Q(t[13]); _knR.localRotation = Q(t[14]); _anR.localRotation = Q(t[15]);
 
             // nobody sleeps on their backpack
-            float pack = 1f - wBack;
+            float pack = pose.Pack;
             if (MathF.Abs(pack - _packShown) > 0.004f)
             {
                 _packShown = pack;
@@ -622,16 +515,11 @@ namespace TLDCoop
             }
         }
 
+        // (filled in field by field, like Rgb: no call into the game is needed to make a turn)
+        private static Quaternion Q(PoseRot r) { Quaternion q = default; q.x = r.X; q.y = r.Y; q.z = r.Z; q.w = r.W; return q; }
+
         // ---- small maths, kept on this side so a frame costs as few calls into the game as possible ----
         private const float Deg = 0.017453292f;
-        private static float Lerp(float a, float b, float t) => a + (b - a) * t;
-        private static float Clamp(float v, float lo, float hi) => v < lo ? lo : v > hi ? hi : v;
-        private static float Ease(float t) => t * t * (3f - 2f * t);
-        private static void Glide(ref float w, float to, float rate, float dt)
-        {
-            w += (to - w) * (1f - MathF.Exp(-rate * dt));
-            if (w < 0.0005f) w = 0f; else if (w > 0.9995f) w = 1f;
-        }
 
         /// <summary>The turn Unity calls Euler(x, y, z) (about z first, then x, then y), in degrees.</summary>
         internal static Quaternion Turn(float x, float y, float z)

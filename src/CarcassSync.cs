@@ -10,6 +10,7 @@ namespace TLDCoop
     /// <summary>
     /// Shared carcasses: meat, hide and guts taken from a dead animal are gone for everyone.
     /// The host decides how much a new carcass holds; after that, whoever harvests sends the new state.
+    /// (0.15 fix) Only one player at a time may harvest or quarter a carcass: CarcassClaim.cs.
     /// </summary>
     internal sealed partial class ItemSync
     {
@@ -115,8 +116,9 @@ namespace TLDCoop
                     if (!animal && now - _sceneReadyAt > 5f && (cur.Pos - me).sqrMagnitude < 3f * 3f)
                     {
                         GearItem gi = null; try { gi = b.GetComponent<GearItem>(); } catch { }
-                        string g = null; try { if (gi != null) g = ObjectGuid.MaybeGetGuidFromGameObject(gi.gameObject); } catch { }
-                        if (gi != null && string.IsNullOrEmpty(g))
+                        string g = null; try { if (gi != null) g = KnownGuid(gi.gameObject); } catch { }
+                        // (0.15) a quarter that is still falling is announced where it comes to rest (ItemGuard's quartering hook)
+                        if (gi != null && string.IsNullOrEmpty(g) && !IsTracked(gi))
                         {
                             CoopMod.Log($"New carcass item {cur.Kind} appeared here, sharing it");
                             OnLocalDrop(gi);
@@ -145,15 +147,28 @@ namespace TLDCoop
                 var last = _carcass[key];
                 _carcass.Remove(key);
                 // only when we used it up ourselves: right next to it, and not just after a friend's change to it
-                if ((last.Pos - me).sqrMagnitude > 3.5f * 3.5f) continue;
-                if (Time.realtimeSinceStartup - last.RemoteAt < 4f) continue;
-                if (Time.realtimeSinceStartup - _lastRemoteRemoval < 1.5f) continue; // a friend picked it up
+                // ((0.15 fix) or it is the carcass this game has just worked under its claim: then nobody else could have)
+                if (!CcWorkedOn(key))
+                {
+                    if ((last.Pos - me).sqrMagnitude > 3.5f * 3.5f) continue;
+                    if (Time.realtimeSinceStartup - last.RemoteAt < 4f) continue;
+                    if (Time.realtimeSinceStartup - _lastRemoteRemoval < 1.5f) continue; // a friend picked it up
+                }
+                else if ((last.Pos - me).sqrMagnitude > 25f * 25f) continue; // far off by now: the game's own clean-up, not our work
                 var w = _net.Begin(Msg.CarcassGone);
                 w.Put(CoopMod.CurrentScene()); w.Put(last.Kind ?? ""); w.Put(last.Pos.x); w.Put(last.Pos.y); w.Put(last.Pos.z);
                 w.Put(last.Guid ?? "");
                 _net.Send(w, DeliveryMethod.ReliableOrdered);
                 CoopMod.Log($"Carcass {last.Kind} used up here");
             }
+        }
+
+        /// <summary>(0.15 fix, carcass claims) What this game changed on its carcasses goes out now, before a claim is given back.</summary>
+        internal void FlushCarcassesNow()
+        {
+            if (!Active) return;
+            _nextBodyPoll = 0f;
+            WatchCarcasses();
         }
 
         private void SendCarcass(BodyHarvest b, string why)
@@ -231,6 +246,8 @@ namespace TLDCoop
                 if (b == null) { CoopMod.Log($"Carcass {Kind} not found here (it may not have died here yet)"); Instance.RetryCarcass(this); return; }
                 if (Gone)
                 {
+                    // (0.15 fix) our harvest screen on it is closed first (the game's Cancel): never a screen on a removed carcass
+                    CcBeforeRemoteGone(b);
                     Instance._carcass.Remove(b.Pointer);
                     // take the whole thing away, not just its harvest data
                     GearItem gi = null; BaseAi ai = null;
@@ -245,6 +262,9 @@ namespace TLDCoop
                     CoopMod.Log($"Carcass {Kind} used up by a friend");
                     return;
                 }
+                // (0.15 fix) the carcass this game works under its claim: nobody else may change it now, so this state is
+                // older than our work (typically the host's first roll arriving late); not applied, our result goes out instead
+                if (CcStaleForUs(b)) return;
                 b.Deserialize(Text, false);
                 var s = SigOf(b);
                 s.RemoteAt = Time.realtimeSinceStartup;

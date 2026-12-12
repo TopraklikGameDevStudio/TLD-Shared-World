@@ -37,7 +37,7 @@ namespace TLDCoop
                 {
                     var m = HarmonyLib.AccessTools.Method(t, name, args);
                     if (m == null) throw new MissingMethodException(name);
-                    h.Patch(m, prefix: new HarmonyLib.HarmonyMethod(typeof(WeatherPatches), nameof(WeatherPatches.SkipOnClient)));
+                    HookGuard.Patch(h, m, prefix: new HarmonyLib.HarmonyMethod(typeof(WeatherPatches), nameof(WeatherPatches.SkipOnClient)));
                     ok++;
                 }
                 catch (Exception e) { CoopMod.Log($"Weather: could not hook {t.Name}.{name} ({e.Message})"); }
@@ -149,6 +149,9 @@ namespace TLDCoop
             }
         }
 
+        /// <summary>Host: the clock has just been moved (a job's time): tell the friends at once.</summary>
+        internal void SendTimeNow() { _nextTime = 0f; }
+
         /// <summary>A new client should get the full picture right away.</summary>
         public void ForceSendSoon()
         {
@@ -192,6 +195,9 @@ namespace TLDCoop
                 // asleep together with the host: our clock is steered towards the host's, a jump would cut the sleep short
                 try { var sl = CoopMod.Instance.Sleep; if (sl != null && sl.HostClock(hostHours, diff)) return; } catch { }
                 if (diff < 0.05f) return; // within 3 in-game minutes, leave it alone
+                // (0.15, wp8) behind the host while this player's own job runs: WorkTime settles the clock when the job ends (a jump now
+                // could end the game's job early, or stop a reading that turns dark)
+                try { if (signed < 0f && WorkTime.Instance != null && WorkTime.Instance.JobOn) return; } catch { }
                 // ahead because this player is waiting out a job's time: not to be set back (see WorkTime)
                 try { if (signed > 0f && WorkTime.Instance != null && WorkTime.Instance.HoldsAhead()) return; } catch { }
                 uni.SetElapsedHours(hostHours);

@@ -84,7 +84,7 @@ namespace TLDCoop
         {
             try
             {
-                h.Patch(AccessTools.Method(typeof(TimeOfDay), nameof(TimeOfDay.SetDayLengthScale), new[] { typeof(float) }),
+                HookGuard.Patch(h, AccessTools.Method(typeof(TimeOfDay), nameof(TimeOfDay.SetDayLengthScale), new[] { typeof(float) }),
                     prefix: new HarmonyMethod(typeof(SleepPatches), nameof(SleepPatches.SetDayLengthScalePrefix)));
                 _hooked = true;
                 CoopMod.Log($"Shared sleep: hook in place, setting {(SafePref() ? "on" : "off")}");

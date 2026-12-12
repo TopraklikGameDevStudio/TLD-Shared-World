@@ -45,13 +45,13 @@ namespace TLDCoop
             try
             {
                 var m = AccessTools.Method(typeof(Panel_Map), nameof(Panel_Map.RevealOnPolaroidDiscovery), new[] { typeof(string), typeof(bool) });
-                if (m != null) { h.Patch(m, postfix: new HarmonyMethod(typeof(MapRevealPatches), nameof(MapRevealPatches.PolaroidPostfix))); ok++; }
+                if (m != null) { HookGuard.Patch(h, m, postfix: new HarmonyMethod(typeof(MapRevealPatches), nameof(MapRevealPatches.PolaroidPostfix))); ok++; }
             }
             catch (Exception e) { CoopMod.Log("Shared map: postcard hook failed (" + e.Message + ")"); }
             try
             {
                 var m = AccessTools.Method(typeof(Panel_Map), nameof(Panel_Map.UnlockRegionMap), new[] { typeof(string) });
-                if (m != null) { h.Patch(m, postfix: new HarmonyMethod(typeof(MapRevealPatches), nameof(MapRevealPatches.RegionPostfix))); ok++; }
+                if (m != null) { HookGuard.Patch(h, m, postfix: new HarmonyMethod(typeof(MapRevealPatches), nameof(MapRevealPatches.RegionPostfix))); ok++; }
             }
             catch (Exception e) { CoopMod.Log("Shared map: region map hook failed (" + e.Message + ")"); }
             CoopMod.Log($"Shared map: {ok} of 2 reveal hooks in place (postcards, region maps)");

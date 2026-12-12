@@ -27,7 +27,7 @@ namespace TLDCoop
     ///   - The owner decides health and death and tells the host; the host stays the keeper of carcasses.
     ///   - Setting HayvanSahipligi off, or a hand-over that fails: the animal stays with the host as before 0.9.0.
     /// </summary>
-    internal sealed class AnimalSync
+    internal sealed partial class AnimalSync
     {
         internal static AnimalSync Instance;
         private readonly Network _net;
@@ -52,7 +52,7 @@ namespace TLDCoop
             {
                 var m = AccessTools.Method(typeof(BaseAi), nameof(BaseAi.Serialize), Type.EmptyTypes);
                 if (m == null) throw new MissingMethodException("this game version has no such method");
-                h.Patch(m, prefix: new HarmonyMethod(typeof(AiSavePatch), nameof(AiSavePatch.Prefix)), postfix: new HarmonyMethod(typeof(AiSavePatch), nameof(AiSavePatch.Postfix)));
+                HookGuard.Patch(h, m, prefix: new HarmonyMethod(typeof(AiSavePatch), nameof(AiSavePatch.Prefix)), postfix: new HarmonyMethod(typeof(AiSavePatch), nameof(AiSavePatch.Postfix)));
                 SaveHook = true;
             }
             catch (Exception e) { CoopMod.Log("Animals: could not hook the animal save (" + e.Message + "): an animal that a friend's game runs is saved standing idle on the host"); }
@@ -83,6 +83,8 @@ namespace TLDCoop
         {
             _on = OwnershipOn;
             try { TrackStruggle(); } catch { }
+            try { FightTick(); } catch (Exception e) { Once("fight", "Animals (0.15 tick): " + e.Message); }
+            try { if (_net.Mode != NetMode.Off) SweepStrays(Time.realtimeSinceStartup); } catch (Exception e) { if (!_loggedSweep) { _loggedSweep = true; CoopMod.Log("Animals (strays): " + e.Message); } }
             if (!InShared) { if (_puppets.Count > 0 || _ownedHere.Count > 0) ReleaseAll(); return; }
             try
             {
@@ -91,7 +93,58 @@ namespace TLDCoop
             }
             catch (Exception e) { if (!_loggedError) { _loggedError = true; CoopMod.Log("Animals: " + e); } }
         }
-        private bool _loggedError;
+        private bool _loggedError, _loggedSweep;
+
+        // =============================== strays ===============================
+        // 0.14.4: animals a game was told not to take away (a friend's game still had them) dropped out of their spawn
+        // region and went on as animals of no region. Saved like that, they came back on every load and were never
+        // culled, while the regions made new ones: in one evening a region held 18 such wolves and extra bears.
+        // A survival game of its own never has region-less wolves, bears, deer, rabbits, moose or ptarmigan, so such an
+        // animal that no friend needs any more is taken away, out of everyone's sight. (Timberwolf packs and cougars
+        // live outside regions on purpose and are left alone.)
+        private static readonly HashSet<string> StrayKinds = new() { "WILDLIFE_Wolf", "WILDLIFE_Bear", "WILDLIFE_Rabbit", "WILDLIFE_Stag", "WILDLIFE_Doe", "WILDLIFE_Moose", "WILDLIFE_Ptarmigan" };
+        private const float StraySightM = 60f;
+        private float _nextSweep;
+        internal int StraysRemoved; internal string StrayLast = "-";
+
+        private void SweepStrays(float now)
+        {
+            if (now < _nextSweep) return;
+            _nextSweep = now + 10f;
+            if (!WorldSync.InGame() || WorldSync.Loading()) return;
+            string scene = CoopMod.CurrentScene();
+            var eyes = new List<Vector3>();
+            try { var me = GameManager.GetPlayerTransform(); if (me != null) eyes.Add(me.position); } catch { }
+            try { foreach (var s in CoopMod.Instance.Players.Snapshot()) if (s.HasState && s.Scene == scene) eyes.Add(s.Pos); } catch { }
+            int removed = 0, near = 0; var kinds = new Dictionary<string, int>();
+            foreach (var ai in UnityEngine.Object.FindObjectsOfType<BaseAi>())
+            {
+                if (ai == null) continue;
+                try
+                {
+                    if (IsKept(ai.Pointer)) continue;
+                    if (ai.GetAiMode() == AiMode.Dead) continue;
+                    if (ai.GetSpawnRegionParent() != null) continue;
+                    var kind = Kind(ai.gameObject);
+                    if (!StrayKinds.Contains(kind)) continue;
+                    var p = ai.transform.position;
+                    bool seen = false;
+                    foreach (var e in eyes) if (Vector3.Distance(e, p) < StraySightM) { seen = true; break; }
+                    if (seen) { near++; continue; }
+                    try { ai.Despawn(); } catch { UnityEngine.Object.Destroy(ai.gameObject); }
+                    removed++; kinds[kind] = kinds.TryGetValue(kind, out var k) ? k + 1 : 1;
+                }
+                catch { }
+            }
+            if (removed > 0)
+            {
+                StraysRemoved += removed;
+                var sb = new System.Text.StringBuilder();
+                foreach (var kv in kinds) sb.Append(sb.Length > 0 ? ", " : "").Append(kv.Key).Append(" x").Append(kv.Value);
+                StrayLast = $"{scene}: {removed} taken away ({sb}), {near} still in someone's sight";
+                CoopMod.Log($"Animals: {removed} stray animal(s) of no spawn region taken away in {scene} ({sb}){(near > 0 ? $", {near} more once nobody sees them" : "")}");
+            }
+        }
 
         // =============================== ownership: what both sides share ===============================
         /// <summary>Test harness: 0 = the setting decides, 1 = on, 2 = off.</summary>
@@ -109,6 +162,7 @@ namespace TLDCoop
         internal const byte NoTarget = 255, OtherTarget = 254;                // what an animal has in mind: nobody / something that is not a player
         private const byte Yours = 1, GiveBack = 2, TakenBack = 3, No = 4;     // host -> client (Msg.AnimalOwner)
         private const byte Took = 1, CouldNot = 2, Back = 3, Busy = 4, Want = 5, Died = 6, Sensed = 7; // client -> host (Msg.AnimalOwnerNote)
+        private const byte Taken = 8;             // 0.15, client -> host: caught in that player's hands (a stunned rabbit): it leaves the world, no carcass
         private const float NearerBy = 0.7f;      // a new owner's player must be at least 30 % nearer than the owner's
         private const float MinHold = 5f;         // no change of hands more often than this
         private const float SensedHold = 12f;     // after it went to the player it noticed, the distance rule waits this long
@@ -130,7 +184,7 @@ namespace TLDCoop
         {
             var s = new OwnState { Target = NoTarget, Hp = -1f, Known = true };
             var t = ai.transform; s.Pos = t.position; s.Yaw = t.eulerAngles.y;
-            s.Mode = (byte)(int)ai.GetAiMode();
+            s.Mode = ReportedMode(ai, ai.GetAiMode()); // (0.15: "struggle" while it has this game's player in one)
             try { s.Hp = ai.m_CurrentHP; } catch { }
             try { s.Bleeding = ai.m_BleedingOut; s.BleedElapsed = ai.m_ElapsedBleedingOutMinutes; s.BleedDeath = ai.m_DeathAfterBleeingOutMinutes; } catch { }
             try { s.Wounded = ai.m_Wounded; s.WoundedElapsed = ai.m_ElapsedWoundedMinutes; } catch { }
@@ -297,7 +351,14 @@ namespace TLDCoop
             if (mode != (byte)(int)AiMode.Struggle || owner == _net.LocalId) return reported;
             try
             {
-                if (CoopMod.Instance.Players.TryGetState(owner, out var sc, out var pp) && sc == CoopMod.CurrentScene()) return pp;
+                if (CoopMod.Instance.Players.TryGetState(owner, out var sc, out var pp) && sc == CoopMod.CurrentScene())
+                {
+                    // 0.15: the game plays a struggle with the animal standing where its attack ended (the player's view goes
+                    // to a bone of the animal), so its owner's report is the spot the struggle animation is made for. Only a
+                    // report that is far from where this game draws the player (lag, a jump) is not believed.
+                    var off = reported - pp; off.y = 0f;
+                    return off.sqrMagnitude <= StruggleNearM * StruggleNearM ? reported : pp;
+                }
             }
             catch { }
             return reported;
@@ -317,6 +378,11 @@ namespace TLDCoop
             public float Range = 60f, FeedRange = 10f, SleepRange = 6f;
             public AiMode PreMode = AiMode.Wander;   // what it was doing here before it was handed over
             public readonly Waking Wake = new();
+            public byte GoesFor = Protocol.HostId;   // who it goes for, decided when it noticed a player (until GoesForUntil)
+            public float GoesForUntil, SentOnAt = -100f;
+            // ---- 0.15 ----
+            public byte NextTo = 255; public float NextToUntil;   // called back from one friend for another: goes on to them when it is home
+            public Vector3 SentPos; public float SentYaw, SentHp, NextStill; public byte SentMode = 255, SentOwner = 255, SentTarget = 255; // what the last state said (a still animal is sent less often)
         }
         private readonly Dictionary<IntPtr, HostAnimal> _hostAnimals = new();
         private readonly Dictionary<ushort, HostAnimal> _hostById = new();
@@ -337,6 +403,7 @@ namespace TLDCoop
             // (the bodies are gone with the region, or the shared game is over: nothing here follows anybody any more)
             foreach (var ha in _hostAnimals.Values) if (ha.Pup != null) { Release(ha.Pup); ha.Pup = null; }
             _hostAnimals.Clear(); _hostById.Clear(); _away.Clear(); _hereSince.Clear(); _hostList = null; _nextHostList = 0f; _hostScene = null; _friendsHere = 0;
+            _engageQueue.Clear();
         }
 
         private void HostUpdate()
@@ -344,6 +411,7 @@ namespace TLDCoop
             float now = Time.realtimeSinceStartup;
             var scene = CoopMod.CurrentScene();
             if (scene != _hostScene) { ResetHost(); _hostScene = scene; _nextHostList = now + 3f; return; } // let the region load
+            if (_engageQueue.Count > 0) SendOnToFriends(now);
             if (now >= _nextHostList)
             {
                 _nextHostList = now + 2f;
@@ -391,15 +459,30 @@ namespace TLDCoop
                 _nextOwnTick = now + 0.25f;
                 try { OwnershipTick(now, scene); } catch (Exception e) { Once("tick", "Animal ownership: " + e); }
             }
-            if (now < _nextHostSend || _hostAnimals.Count == 0) return;
+            if (now < _nextHostSend) return;
+            if (_hostAnimals.Count == 0)
+            {
+                // 0.15: no animal here at all (once the region has been looked through): say so once a second, so a friend's
+                // game goes on following and does not make animals of its own that nobody else would see
+                if (_hostList != null && now >= _nextEmptySend && _present.Count > 0)
+                {
+                    _nextEmptySend = now + 1f;
+                    var e = _net.Begin(Msg.AnimalStates); e.Put(scene); e.Put((ushort)0);
+                    SendStates(e);
+                    StatesEmpty++;
+                }
+                return;
+            }
             _nextHostSend = now + 0.1f;
+            // 0.15: only friends standing in this region use these (the others drop them): with none here, nothing is sent
+            if (_present.Count == 0) return;
             // several small packets: one unreliable packet holds about 1000 bytes
             NetDataWriter w = null; int countPos = 0; ushort n = 0;
             void Flush()
             {
                 if (w == null || n == 0) return;
                 var data = w.Data; data[countPos] = (byte)(n & 0xFF); data[countPos + 1] = (byte)(n >> 8);
-                _net.Send(w, DeliveryMethod.Unreliable);
+                SendStates(w);
                 w = null; n = 0;
             }
             foreach (var ha in _hostAnimals.Values)
@@ -417,18 +500,31 @@ namespace TLDCoop
                     else
                     {
                         var t = ha.Ai.transform; p = t.position; yaw = t.eulerAngles.y;
-                        mode = (byte)(int)ha.Ai.GetAiMode();
+                        mode = ReportedMode(ha.Ai, ha.Ai.GetAiMode()); // (0.15: "struggle" while it has the host's player in one)
                         try { hp = ha.Ai.m_CurrentHP; } catch { }
                         target = TargetOf(ha.Ai);
                     }
                 }
                 catch { continue; }
+                // 0.15: an animal that has not moved or changed (asleep, dead, standing) is sent twice a second instead of ten times
+                bool same = mode == ha.SentMode && ha.Owner == ha.SentOwner && target == ha.SentTarget && Mathf.Abs(hp - ha.SentHp) < 0.05f
+                            && (p - ha.SentPos).sqrMagnitude < 0.0009f && Mathf.Abs(Mathf.DeltaAngle(yaw, ha.SentYaw)) < 1f;
+                if (same && now < ha.NextStill) { StatesSkipped++; continue; }
+                ha.SentPos = p; ha.SentYaw = yaw; ha.SentHp = hp; ha.SentMode = mode; ha.SentOwner = ha.Owner; ha.SentTarget = target;
+                ha.NextStill = now + StillEvery;
+                StatesSent++;
                 if (w == null) { w = _net.Begin(Msg.AnimalStates); w.Put(scene); countPos = w.Length; w.Put((ushort)0); }
                 w.Put(ha.Id); w.Put(p.x); w.Put(p.y); w.Put(p.z); w.Put((short)Mathf.RoundToInt(yaw * 100f / 2f)); w.Put(mode);
                 w.Put(ha.Owner); w.Put(target); w.Put(hp);
                 if (++n >= 32) Flush();
             }
             Flush();
+        }
+
+        /// <summary>Host (0.15): animal states go to each friend standing in this region (others would only drop them).</summary>
+        private void SendStates(NetDataWriter w)
+        {
+            foreach (var id in _present) _net.SendTo(id, w, DeliveryMethod.Unreliable);
         }
 
         private void SendInfo(string scene, HostAnimal ha)
@@ -562,11 +658,79 @@ namespace TLDCoop
             if (best != 255 && best != ha.Owner && dBest <= Reach(ha, mode) && dBest <= dOwner * NearerBy)
             {
                 string why = $"player {best} is nearest ({dBest:0} m, its owner's player " + (ownerAround ? $"{dOwner:0} m)" : "is not around)");
-                if (pup != null) AskBack(ha, why, now); // home first; if a third player is the one, the next round hands it on
+                if (pup != null) { ha.NextTo = best; ha.NextToUntil = now + PassOnWait; AskBack(ha, why, now); } // home first, then on to that player (PassOn)
                 else if (!ha.NoHandover && now >= ha.RetryAt && !Refusing(best, now)) Offer(ha, best, why, false, now);
             }
             else if (pup != null && dOwner > ha.Range * 1.3f + 10f)
                 AskBack(ha, ownerAround ? $"its owner's player moved away ({dOwner:0} m)" : "its owner's player is not around", now);
+        }
+
+        // ---------------- host: who a predator goes for ----------------
+        // 0.14.4: the host's game only knows the host's player. With the players standing together a wolf or a bear
+        // noticed the host first and went for them; a friend was only dealt with when clearly nearer while the animal
+        // was still calm, so in play friends were never attacked. Now, at the moment a calm predator of the host's would
+        // go for the host's player, the nearest player is the one: if that is a friend, the animal goes to the friend's
+        // game, whose own senses then go for that friend.
+        internal int EngageFriend, EngageHost; internal string EngageLast = "-";
+        private readonly List<(HostAnimal Ha, byte To, string Why)> _engageQueue = new();
+        private const float EngageDecided = 8f;   // one decision per encounter (the game asks for the mode again and again)
+        private const float EngageAgain = 30f;    // sent on to a friend: not again for this long (no back and forth)
+
+        private static bool EngageMode(AiMode m) => m == AiMode.Stalking || m == AiMode.Attack || m == AiMode.PassingAttack || m == AiMode.HoldGround || m == AiMode.HideAndSeek;
+
+        /// <summary>
+        /// From the mode hook on the host, for an animal the host's game runs, as it is about to go for a player.
+        /// True = it must not go for the host's player: a nearer friend gets it (it is handed over in a moment).
+        /// </summary>
+        internal static bool RedirectEngage(BaseAi ai, AiMode mode)
+        {
+            var me = Instance;
+            if (me == null || !EngageMode(mode) || me._net.Mode != NetMode.Host || !me._on) return false;
+            if (!me._hostAnimals.TryGetValue(ai.Pointer, out var ha) || ha.Pup != null || !ha.Predator) return false;
+            float now = Time.realtimeSinceStartup;
+            if (now < ha.GoesForUntil) return ha.GoesFor != Protocol.HostId;
+            AiMode cur; try { cur = ai.GetAiMode(); } catch { return false; }
+            if (!CanChangeHands(cur)) return false;              // busy with somebody already: it carries on
+            if (me.TargetOf(ai) == OtherTarget) return false;    // not after a player at all
+            ha.GoesFor = Protocol.HostId; ha.GoesForUntil = now + EngageDecided;
+            Vector3 pos; try { pos = ai.transform.position; } catch { return false; }
+            float dHost = float.MaxValue, dBest = float.MaxValue; byte best = 255;
+            foreach (var c in me._cands)
+            {
+                float d = Vector3.Distance(c.Pos, pos);
+                if (c.Id == Protocol.HostId) dHost = d;
+                // (0.15, 3-4 players: the nearest friend whose game can take it; one with ownership switched off is passed over)
+                else if (d < dBest && !me.Refusing(c.Id, now)) { dBest = d; best = c.Id; }
+            }
+            if (best == 255) return false;                       // nobody else here: the host's player it is
+            string kind = KindOf(ai), host = dHost < 1e6f ? $"{dHost:0} m" : "down";
+            bool can = !ha.Pinned && ha.Pending == 0 && !ha.NoHandover && now >= ha.RetryAt && Rested(ha, now)
+                       && now - ha.SentOnAt >= EngageAgain && !me.Refusing(best, now) && dBest <= ha.Range;
+            if (!can || dBest >= dHost)
+            {
+                me.EngageHost++;
+                me.EngageLast = $"{kind} {ha.Id} {mode}: host ({host}; player {best} {dBest:0} m)" + (dBest < dHost ? ", could not change hands" : "");
+                CoopMod.Log($"{kind} {ha.Id} noticed the host's player and goes for them ({mode}): the host {host} away, player {best} {dBest:0} m"
+                            + (dBest < dHost ? " (nearer, but it could not change hands now)" : ""));
+                return false;
+            }
+            ha.GoesFor = best; ha.SentOnAt = now;
+            me.EngageFriend++;
+            me.EngageLast = $"{kind} {ha.Id} {mode}: player {best} ({dBest:0} m; host {host})";
+            me._engageQueue.Add((ha, best, $"it was about to go for the host's player ({mode}), but player {best} is nearer ({dBest:0} m, the host {host})"));
+            return true;
+        }
+
+        /// <summary>Host: predators that noticed the players and are to go for a friend go to that friend's game.</summary>
+        private void SendOnToFriends(float now)
+        {
+            var q = _engageQueue.ToArray(); _engageQueue.Clear();
+            foreach (var (ha, to, why) in q)
+            {
+                if (ha.Ai == null || ha.Pup != null || ha.Pending != 0 || !_hostById.ContainsKey(ha.Id)) continue;
+                if (Offer(ha, to, why, false, now)) ha.HoldUntil = now + SensedHold;
+                else ha.GoesFor = Protocol.HostId;
+            }
         }
 
         /// <summary>
@@ -611,6 +775,7 @@ namespace TLDCoop
             float now = Time.realtimeSinceStartup;
             var pup = ha.Pup; byte was = ha.Owner;
             ha.Owner = Protocol.HostId; ha.Pending = 0; ha.Pinned = false; ha.Round++; ha.LastChangeAt = now;
+            ha.GoesFor = Protocol.HostId; // (whatever it was sent on for is over: here it may go for the host's player)
             if (pup == null) return;
             var s = given ?? pup.Last;
             if (given == null) { s.Pos = pup.Reported; s.Yaw = pup.Yaw; s.Mode = pup.Mode; if (pup.Hp > 0f) s.Hp = pup.Hp; }
@@ -631,6 +796,8 @@ namespace TLDCoop
             try
             {
                 var entered = MakeLiving(ai, s, ha.PreMode, ha.Wake, was);
+                // 0.15: it was stunned where it ran (a friend's stone): it stays stunned here for its own time
+                if ((AiMode)s.Mode == AiMode.Stunned) { try { ai.Stun(ai.transform.position); entered = SafeMode(ai); } catch { } }
                 CoopMod.Log($"{KindOf(ai)} {ha.Id} runs on the host's game again ({why}): {entered}, hp {s.Hp:0.#}" + (s.Bleeding ? ", bleeding" : ""));
             }
             catch (Exception e) { Once("home" + ha.Id, $"{KindOf(ai)} {ha.Id} came back to the host but would not start again: {e.Message}"); }
@@ -729,11 +896,18 @@ namespace TLDCoop
                     if (ha.Owner != from) return;
                     // (detail 1: that game says it never ran it, so it has nothing to send along)
                     ComeHome(ha, detail == 1 ? (OwnState?)null : s, string.IsNullOrEmpty(reason) ? "given back" : reason, false, true);
+                    PassOn(ha, now);
                     break;
                 case Died:
                     if (ha.Owner != from) return;
                     s.Mode = (byte)(int)AiMode.Dead;
                     ComeHome(ha, s, "it died there", false, true);
+                    break;
+                case Taken:
+                    // 0.15: caught in that player's hands (a stunned rabbit): out of the world for everybody, no carcass anywhere
+                    if (ha.Owner != from) return;
+                    Handovers++;
+                    RemoveHostAnimal(ha, $"player {from} caught it");
                     break;
                 case Busy:
                     if (ha.Owner != from || ha.Pending != 2) return;
@@ -769,7 +943,7 @@ namespace TLDCoop
                     foreach (var c in _cands) if (c.Id == from && Vector3.Distance(c.Pos, pos) <= Reach(ha, mode)) near = true;
                     if (!near) return;
                     string why = $"it noticed player {from} ({(AiMode)detail})";
-                    if (ha.Pup != null) { ha.HoldUntil = now + SensedHold; AskBack(ha, why, now); }
+                    if (ha.Pup != null) { ha.HoldUntil = now + SensedHold; ha.NextTo = from; ha.NextToUntil = now + PassOnWait; AskBack(ha, why, now); }
                     else if (!ha.NoHandover && now >= ha.RetryAt && !Refusing(from, now) && Offer(ha, from, why, false, now)) ha.HoldUntil = now + SensedHold;
                     break;
                 }
@@ -876,6 +1050,16 @@ namespace TLDCoop
             public float UrgeAt, NextUrge, ClearTargetAt; public AiMode UrgeMode; // it noticed this game's player and was held back
             public bool PredKnown, Pred;
             public readonly Waking Wake = new();
+            // ---- 0.15: what its owner's animal is doing, shown on this body (AnimalFight.cs) ----
+            public byte ShownMode, ShowKind;          // the owner's mode this body shows now; 0 nothing, 1 while moving too, 2 only standing at its spot
+            public int ShownLevel;                    // how much it shows of it (AnimalSync.ShowLevel when the mode began)
+            public int Wrote = -1, AiStateId, Trig, BaseHash; // the animator's AiState we wrote (-1 none), its id, a trigger still to fire, the state before the show began
+            public bool Started, Fired, Held, Bob, Checked; // at its spot and begun; the trigger went out; held there (struggle); no animation came: a lunge instead
+            public bool EventsOff, EventsWere;        // its animation events are switched off (a fight's events are for the owner's player), and what they were
+            public float ShowSince, CheckAt; public Vector3 HoldOff; public uint LoopId; public string Clip = "-";
+            public byte ForceMode; public float ForceUntil; // test command "animal show"
+            public bool Taken;                        // client: caught in this player's hands; it is gone from the shared world
+            public sbyte TapOk, AiOk;                 // its animator has the struggle's tap bar / the AiState number: 0 not asked yet, 1 yes, -1 no
         }
 
         private readonly Dictionary<ushort, Info> _infos = new();
@@ -916,6 +1100,7 @@ namespace TLDCoop
 
             foreach (var pup in _byId.Values)
             {
+                if (pup.Taken) continue; // (0.15: in this player's hands, about to leave the world: nothing here touches it)
                 if (pup.Mine)
                 {
                     // it runs on this game: nothing here steers it, we only watch over it and report it
@@ -971,6 +1156,7 @@ namespace TLDCoop
                 foreach (var ai in UnityEngine.Object.FindObjectsOfType<BaseAi>())
                 {
                     if (ai == null || _puppets.Contains(ai.Pointer) || _ownedHere.Contains(ai.Pointer)) continue;
+                    if (_takenHere.Contains(ai.Pointer)) continue; // (0.15: a caught rabbit in this player's hands, or let go again)
                     try { if (ai.GetAiMode() == AiMode.Dead) continue; } catch { }
                     // (one that is fighting this game's player right now is not pulled away in the middle of it)
                     if (_on && EngagedHere(ai)) continue;
@@ -1171,6 +1357,8 @@ namespace TLDCoop
                 pup.UrgeAt = 0f; pup.ClearTargetAt = 0f;
                 _ownedHere.Add(ai.Pointer); _mineByAi[ai.Pointer] = pup;
                 entered = MakeLiving(ai, s, AiMode.None, pup.Wake, Protocol.HostId);
+                // 0.15: handed over stunned (this player's stone): stunned here too, so the game lets this player pick it up
+                if ((AiMode)s.Mode == AiMode.Stunned) { try { ai.Stun(ai.transform.position); entered = SafeMode(ai); } catch { } }
             }
             catch (Exception e)
             {
@@ -1316,14 +1504,23 @@ namespace TLDCoop
         {
             var me = Instance;
             if (me == null || !me._byAi.TryGetValue(ai.Pointer, out var pup) || pup.Dead) return;
+            // 0.15: what its owner's animal is doing (attack, struggle, feeding ...) shows on this body
+            try { me.Show(pup, ai); } catch (Exception e) { me.Once("show", "Animal show: " + e.Message); }
             var t = ai.transform;
+            Vector3 d; float slack = 0.75f, pull = 5f;
+            if (pup.Held)
+            {
+                // in a struggle it stays exactly where its owner has it, turned the same way (it is not walking anywhere)
+                d = pup.Target + pup.HoldOff - t.position; slack = 0.05f; pull = 12f;
+                try { t.rotation = Quaternion.Slerp(t.rotation, Quaternion.Euler(0f, pup.Yaw, 0f), 1f - Mathf.Exp(-10f * Time.deltaTime)); } catch { }
+            }
             // where the host's animal is right now (its last report plus the time since)
-            var d = pup.Target + pup.HostVel * Mathf.Min(Time.realtimeSinceStartup - pup.LastStateAt, 0.3f) - t.position;
+            else d = pup.Target + pup.HostVel * Mathf.Min(Time.realtimeSinceStartup - pup.LastStateAt, 0.3f) - t.position;
             d.y = 0f;
             float dist = d.magnitude;
-            if (dist < 0.75f || dist > 25f) return;
+            if (dist < slack || dist > 25f) return;
             // close most of the gap within a quarter second, never overshooting
-            float step = (dist - 0.75f) * (1f - Mathf.Exp(-5f * Time.deltaTime));
+            float step = (dist - slack) * (1f - Mathf.Exp(-pull * Time.deltaTime));
             var off = d / dist * step;
             // the game's path-walker owns the position: a plain move of the model is undone next frame, so move the walker
             if (!me._agentMoveBroken)
@@ -1569,6 +1766,7 @@ namespace TLDCoop
 
         private void Release(Puppet pup)
         {
+            EndShow(pup); // 0.15: whatever it showed of its owner's animal (animation, growl) ends with the following
             // by the remembered address: a destroyed animal no longer answers as "not null"
             if (pup.AiPtr != IntPtr.Zero) { _puppets.Remove(pup.AiPtr); _byAi.Remove(pup.AiPtr); pup.AiPtr = IntPtr.Zero; }
             if (pup.AgentPtr != IntPtr.Zero) { _puppets.Remove(pup.AgentPtr); pup.AgentPtr = IntPtr.Zero; }
@@ -1586,8 +1784,8 @@ namespace TLDCoop
             _away.Clear();
             // client: what ran on this game simply goes on running here; the puppets are let go as before
             foreach (var p in _byId.Values) { Release(p); p.Mine = false; }
-            _byId.Clear(); _puppets.Clear(); _byAi.Clear(); _failed.Clear(); _lastReact.Clear();
-            _ownedHere.Clear(); _mineByAi.Clear(); _corpses.Clear();
+            _byId.Clear(); _puppets.Clear(); _byAi.Clear(); _failed.Clear(); _lastReact.Clear(); _lastStun.Clear(); _lightUntil.Clear();
+            _ownedHere.Clear(); _mineByAi.Clear(); _corpses.Clear(); _takenHere.Clear();
             _lastStatesAt = -10f; _followingSince = -1f; _agentMoveBroken = false;
         }
 
@@ -1625,14 +1823,16 @@ namespace TLDCoop
         }
 
         // our game wanted a puppet to flee or be stunned (it saw us, or a stone hit it): let its owner decide the same
-        private readonly Dictionary<IntPtr, float> _lastReact = new();
+        private readonly Dictionary<IntPtr, float> _lastReact = new(), _lastStun = new();
         internal static void ForwardReaction(BaseAi ai, AiMode mode)
         {
             var me = Instance;
             if (me == null || !me._byAi.TryGetValue(ai.Pointer, out var pup)) return;
             float now = Time.realtimeSinceStartup;
-            if (me._lastReact.TryGetValue(ai.Pointer, out var t) && now - t < 1.5f) return;
-            me._lastReact[ai.Pointer] = now;
+            // (0.15: a stone's stun has its own clock: the "flee" the animal wanted a moment before must not swallow it)
+            var last = mode == AiMode.Stunned ? me._lastStun : me._lastReact;
+            if (last.TryGetValue(ai.Pointer, out var t) && now - t < 1.5f) return;
+            last[ai.Pointer] = now;
             bool host = me._net.Mode == NetMode.Host;
             var p = GameManager.GetPlayerTransform()?.position ?? ai.transform.position;
             me.SendReaction(host ? pup.Owner : Protocol.HostId, CoopMod.CurrentScene(), pup.Id, (byte)(int)mode, p);
@@ -1653,12 +1853,12 @@ namespace TLDCoop
             var scene = r.GetString(); var id = r.GetUShort(); byte m = r.GetByte();
             var at = new Vector3(r.GetFloat(), r.GetFloat(), r.GetFloat());
             if (scene != CoopMod.CurrentScene()) return;
-            BaseAi ai = null;
+            BaseAi ai = null; HostAnimal hostRuns = null;
             if (_net.Mode == NetMode.Host)
             {
                 if (!_hostById.TryGetValue(id, out var ha) || ha.Ai == null) return;
                 if (ha.Pup != null) { if (ha.Owner != from) SendReaction(ha.Owner, scene, id, m, at); return; } // on to the friend's game that runs it
-                ai = ha.Ai;
+                ai = ha.Ai; hostRuns = ha;
             }
             else if (_byId.TryGetValue(id, out var pup) && pup.Mine) ai = pup.Ai;
             if (ai == null) return;
@@ -1668,8 +1868,15 @@ namespace TLDCoop
                 var cur = ai.GetAiMode();
                 if (cur == AiMode.Dead) return;
                 if (mode == AiMode.Stunned) ai.Stun(ai.transform.position);
-                else if (cur != AiMode.Flee && cur != AiMode.Attack && cur != AiMode.Struggle) ai.SetAiMode(AiMode.Flee);
+                // (0.15: a stunned animal stays stunned: a flee its thrower's game wanted just before or after does not wake it)
+                else if (cur != AiMode.Flee && cur != AiMode.Attack && cur != AiMode.Struggle && cur != AiMode.Stunned)
+                {
+                    // 0.15: away from the player who scared it (this game's AI knows only its own player, and might run toward the friend)
+                    try { ai.m_FleeFromPos = at; } catch { }
+                    ai.SetAiMode(AiMode.Flee);
+                }
                 CoopMod.Log($"{Kind(ai.gameObject)} reacts to a friend: {mode}");
+                if (mode == AiMode.Stunned && hostRuns != null) StunnedBy(hostRuns, from);
             }
             catch (Exception e) { CoopMod.Log("Remote reaction: " + e.Message); }
         }
@@ -1732,6 +1939,7 @@ namespace TLDCoop
                         byte mode = r.GetByte();
                         byte owner = r.GetByte(), target = r.GetByte(); float hp = r.GetFloat();
                         if (!_byId.TryGetValue(id, out var pup)) _byId[id] = pup = new Puppet { Id = id, Target = p, Yaw = yaw, Reported = p };
+                        if (pup.Taken) continue;
                         float tnow = Time.realtimeSinceStartup;
                         pup.Owner = owner;
                         bool saysMine = owner == _net.LocalId;
@@ -2076,7 +2284,13 @@ namespace TLDCoop
     {
         private static bool Prefix(BaseAi __instance, AiMode mode)
         {
-            if (AnimalSync.SettingMode || !AnimalSync.IsPuppet(__instance.Pointer)) return true;
+            if (AnimalSync.SettingMode) return true;
+            if (!AnimalSync.IsPuppet(__instance.Pointer))
+            {
+                // the host's own predator is about to go for the host's player: a nearer friend may be the one it meets
+                try { if (AnimalSync.RedirectEngage(__instance, mode)) return false; } catch { }
+                return true;
+            }
             switch (mode)
             {
                 case AiMode.Dead: case AiMode.Idle: case AiMode.Wander: case AiMode.WanderPaused:

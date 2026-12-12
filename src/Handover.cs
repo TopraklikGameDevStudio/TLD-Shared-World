@@ -23,9 +23,13 @@ namespace TLDCoop
     /// receiver answers a number it has seen before the same way again without building the item a second time.
     /// The one case no order of messages can cover is a connection that dies between the receiver's "taken" and the
     /// giver hearing it: then both have the item. That was chosen over the other order, where it would be lost.
+    /// 0.15: the item sync's rules apply to the item while its offer waits. Put down, placed or thrown meanwhile, it is
+    /// shown to nobody until the answer is in: "taken" -> it never lay there (it simply goes); "no" -> it is shown then.
+    /// The receiver's copy is built as the game saves it, so it keeps the giver's shared id: one item, one id.
     /// </summary>
     internal sealed class HandoverSync
     {
+        internal static HandoverSync Instance;
         internal const float Reach = 2.5f, Cone = 50f;
         private const float ResendFirst = 1.5f;
         private const int MaxSends = 7;
@@ -44,6 +48,7 @@ namespace TLDCoop
             public uint Number; public byte To; public GearItem Item; public int InstanceId;
             public string Scene, Prefab, Name, LightState, Data; public Vector3 Pos; public float Hp; public int Units; public byte Lit;
             public float Since, NextSend; public int Sends; public bool SaidWaiting;
+            public bool DroppedMeanwhile; // (0.15) put into the world while waiting, and not shown to anybody yet
         }
         private Offer _out;
         private uint _nextNumber = (uint)new System.Random().Next(1000, int.MaxValue);
@@ -64,6 +69,7 @@ namespace TLDCoop
 
         public HandoverSync(Network net, RemotePlayers players, Func<bool> worldShared)
         {
+            Instance = this;
             _net = net; _players = players; _shared = worldShared;
             _net.OnMessage += OnMessage;
             _net.OnStopped += () =>
@@ -84,6 +90,28 @@ namespace TLDCoop
         }
 
         internal void KeyPressed() { _pressed = true; }
+
+        /// <summary>
+        /// (0.15, asked by the item sync before it announces a drop) Is this the item whose offer is waiting for its answer?
+        /// Then the drop is held back: nobody is shown it until the answer says whether it stays here.
+        /// </summary>
+        internal bool HoldDrop(GearItem gi)
+        {
+            var o = _out;
+            if (o == null || !Same(o.Item, gi)) return false;
+            if (!o.DroppedMeanwhile) { o.DroppedMeanwhile = true; CoopMod.Log($"Hand-over {o.Number}: {o.Prefab} was put into the world while the offer waits: shown to the friends only if it stays here"); }
+            return true;
+        }
+
+        /// <summary>(0.15, asked by the item sync before it announces a pick-up) This item lay in the world unannounced while
+        /// its offer waited and is picked up again: nobody has to be told, it never left this game.</summary>
+        internal bool ForgetHeldDrop(GearItem gi)
+        {
+            var o = _out;
+            if (o == null || !o.DroppedMeanwhile || !Same(o.Item, gi)) return false;
+            o.DroppedMeanwhile = false;
+            return true;
+        }
 
         // =====================================================================================
         // every frame
@@ -282,6 +310,13 @@ namespace TLDCoop
             Last = FormattableString.Invariant($"kept {o.Prefab} (hand-over {o.Number} to player {o.To}): {why}");
             CoopMod.Log($"Hand-over {o.Number}: {why}: {o.Prefab} stays here");
             if (hud != null && WorldSync.InGame()) Line(hud, 4f);
+            // (0.15) it was put into the world while the offer waited: now that it stays here, the friends are shown it
+            if (o.DroppedMeanwhile)
+            {
+                bool lying = false;
+                try { lying = o.Item != null && o.Item.gameObject != null && o.Item.gameObject.activeInHierarchy && !o.Item.m_InPlayerInventory; } catch { }
+                if (lying) { try { ItemSync.Instance?.OnLocalDrop(o.Item); } catch (Exception e) { Oops("showing the kept item", e); } }
+            }
         }
 
         private void Answered(byte from, uint number, byte answer, string detail)
@@ -322,10 +357,13 @@ namespace TLDCoop
             if (!inBag) { try { inBag = gi.m_InPlayerInventory || InBag(inv, gi); } catch { } }
             if (!inBag)
             {
-                // put down or dropped since the offer: it lies in the world and the friends' games show it there
-                try { ItemSync.Instance?.OnLocalPickup(gi); } catch { }
-                GearManager.DestroyGearObject(gi);
-                return "taken from the ground (it had been put down meanwhile)";
+                // put down or dropped since the offer. (0.15) Held back from the friends meanwhile: it simply goes. Shown to them
+                // after all (a path the hold did not see): they are told it is gone, as for a pick-up.
+                if (!o.DroppedMeanwhile) { try { ItemSync.Instance?.OnLocalPickup(gi); } catch { } }
+                try { ItemSync.Instance?.Untrack(gi); } catch { }
+                bool was0 = ItemSync.Applying; ItemSync.Applying = true;
+                try { GearManager.DestroyGearObject(gi); } finally { ItemSync.Applying = was0; }
+                return o.DroppedMeanwhile ? "taken from the ground (put down meanwhile, never shown to the friends)" : "taken from the ground (it had been put down meanwhile)";
             }
             // nothing we do to it now is news for the item sync
             bool was = ItemSync.Applying; ItemSync.Applying = true;
@@ -480,7 +518,7 @@ namespace TLDCoop
             {
                 if (!string.IsNullOrEmpty(data))
                 {
-                    try { gi = GearItem.InstantiateAndDeserializeGearItem(prefab, data, null, false, false); }
+                    try { gi = GameCompat.InstantiateAndDeserializeGearItem(prefab, data); }
                     catch (Exception e) { CoopMod.Log($"Hand-over {number}: {prefab} could not be built from its full description ({e.Message}): building it from condition and amount"); }
                 }
                 if (gi == null)

@@ -35,6 +35,7 @@ namespace TLDCoop
         public Action<string> RememberCoopSlot = _ => { };
 
         public bool ClientInCoopWorld => _state == ClientState.InCoopWorld;
+        internal void ResumeCoopWorld() => _state = ClientState.InCoopWorld; // 0.15 session guard: taken back after a reconnect, no new world
         /// <summary>Client: the host's world of THIS connection has arrived (an older co-op copy opened before that is not the shared world).</summary>
         public bool FreshWorldHere => _state == ClientState.WaitingForUser || _state == ClientState.Loading || _state == ClientState.InCoopWorld;
         /// <summary>Host: a friend is waiting for the world, so the game must keep running until its save is written.</summary>
@@ -57,6 +58,13 @@ namespace TLDCoop
         // ---------------- client ----------------
         private void BeginJoin()
         {
+            // 0.15 (wp15): the host may take this game back without a new world; SessionGuard says what happens.
+            // (r1) Asked before the InGame() check: InGame() is false for a moment on a loading screen, and a reconnect that
+            // landed there asked for a whole new world; it came after the resume and switched the item sync off again
+            // (OnWorldData: "a game is already running here"). At the main menu a join always asks for the world, as before.
+            bool atMenu = true;
+            try { atMenu = GameManager.IsMainMenuActive(); } catch { }
+            if (!atMenu && (SessionGuard.Reconnecting || SessionGuard.MayResume)) { _state = ClientState.Idle; return; }
             if (WorldSync.InGame())
             {
                 // already inside some game: we can't swap worlds under the player's feet
@@ -107,7 +115,9 @@ namespace TLDCoop
                 string name = SaveMerge.FixedCoopSlot;
                 _slotName = name;
 
-                _built = SaveMerge.BuildCoopSlot(file, own, name, id);
+                var backup = CharBackup.NewerThan(own, out var backupInfo);
+                if (backupInfo != null) CoopMod.Log("Character backup: " + backupInfo);
+                _built = SaveMerge.BuildCoopSlot(file, own, name, id, backup, backupInfo);
                 CoopMod.Log($"Co-op world built as {name}: {_built.FileBytes.Length} bytes, character from {_built.CharacterSource}, scene {_built.Scene}");
 
                 File.WriteAllBytes(Path.Combine(SaveMerge.SaveDir(), name), _built.FileBytes);
@@ -331,20 +341,39 @@ namespace TLDCoop
             _pending.RemoveAt(0);
             if (p.Path == null || !File.Exists(p.Path))
             {
-                CoopMod.Popup(L.T("ORTAK DÜNYA", "SHARED WORLD"), L.T("Oyun kaydı henüz yazılmadı. Oyunda biraz ilerle ya da bir kez uyu/kaydet, sonra arkadaşın tekrar katılsın.", "The game has not been saved yet. Play a little or sleep/save once, then your friend joins again."));
-                var nr = _net.Begin(Msg.WorldNotReady); nr.Put(L.Both("Sunucunun kaydı henüz yazılmadı, birazdan tekrar denenecek", "The host's game has not been saved yet, trying again shortly"));
-                _net.SendTo(p.Id, nr, DeliveryMethod.ReliableOrdered);
+                NotReady(p, "the game has not written this save yet");
                 return;
             }
             byte[] bytes;
             try { bytes = File.ReadAllBytes(p.Path); }
             catch (IOException) { _pending.Insert(0, p); return; } // still being written, try next frame
+            // never send something a friend's game cannot build a world from (0.14.4: a years-old file of the same name was sent once)
+            var bad = SaveMerge.CheckSlotBytes(bytes);
+            if (bad != null)
+            {
+                NotReady(p, "the save file cannot be read (" + bad + ")");
+                return;
+            }
             var w = _net.Begin(Msg.WorldData);
             // PutBytesWithLength uses a 16-bit length (max 64 KB); saves are bigger, so use a 32-bit length
             w.Put(bytes.Length);
             w.Put(bytes);
             _net.SendTo(p.Id, w, DeliveryMethod.ReliableOrdered);
             CoopMod.Log($"World sent to {p.Id}: {bytes.Length} bytes");
+        }
+
+        private bool _toldNotReady;
+
+        /// <summary>Host: no usable save yet. The friend's game asks again by itself every few seconds; the host is told what helps.</summary>
+        private void NotReady(Pending p, string why)
+        {
+            CoopMod.Log($"World not sent to {p.Id}: {why}; the friend's game asks again shortly");
+            string text = L.T("Oyun kaydı henüz yazılmadı. Bir binaya girip çık ya da biraz uyu/zaman geçir; arkadaşın birkaç saniyede bir kendiliğinden tekrar dener.",
+                              "The game has not been saved yet. Go in and out of a building or sleep/pass time a little; your friend's game tries again by itself every few seconds.");
+            if (!_toldNotReady) { _toldNotReady = true; CoopMod.Popup(L.T("ORTAK DÜNYA", "SHARED WORLD"), text); }
+            else CoopMod.Hud(text);
+            var nr = _net.Begin(Msg.WorldNotReady); nr.Put(L.Both("Sunucunun kaydı henüz yazılmadı, birazdan tekrar denenecek", "The host's game has not been saved yet, trying again shortly"));
+            _net.SendTo(p.Id, nr, DeliveryMethod.ReliableOrdered);
         }
 
         private void ClientUpdate(float now)

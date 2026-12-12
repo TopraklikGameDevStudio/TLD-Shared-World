@@ -26,7 +26,37 @@ namespace TLDCoop
     internal sealed class TestHarness
     {
         private sealed class Cmd { public long Seq; public string Name; public string[] Args; public string Target; }
-        private struct Res { public bool Ok; public string Detail; public float After; public Func<Res> Then; public Action AfterLog; public bool Skipped; }
+        internal struct Res { public bool Ok; public string Detail; public float After; public Func<Res> Then; public Action AfterLog; public bool Skipped; }
+
+        // ---- commands and state lines of other modules (0.15): registered by the module itself, no edit here needed ----
+        /// <summary>A test command of another module. args = the words after the command's name.</summary>
+        internal delegate Res Command(string[] args);
+        private static readonly Dictionary<string, Command> _extra = new();
+        private static readonly List<(string Key, Func<string> Get)> _extraState = new();
+        /// <summary>
+        /// Add a test command (lower case name; runs like the built-in ones: same targets, same "TEST seq name: OK/FAIL"
+        /// log line). Use Ok/Fail for an answer now, Later/Until for one that needs time; GuardBlocked() before anything
+        /// a player does (it says why not, or null).
+        /// </summary>
+        internal static void Register(string name, Command run)
+        {
+            if (string.IsNullOrEmpty(name) || run == null) return;
+            name = name.ToLowerInvariant();
+            // the built-in commands always win: the owner's test scripts use them (a module must pick another name)
+            if (Builtin.Contains(name)) { CoopMod.Log($"Test harness: a module's command \"{name}\" has the name of a built-in command; the built-in one runs. Rename it."); return; }
+            if (_extra.ContainsKey(name)) CoopMod.Log($"Test harness: command \"{name}\" registered twice; the later one runs");
+            _extra[name] = run;
+        }
+        /// <summary>The names of the built-in commands (top level of Exec), which modules cannot take.</summary>
+        internal static readonly HashSet<string> Builtin = new() { "addr", "afflict", "aggro", "animalcount", "backupnow", "blobs", "coopmenu", "cput", "csearch", "ctake", "door", "down", "downtimer", "drop", "equip", "esc", "fatigue", "figure", "findmodels", "fire", "ghost", "give", "giveup", "ground", "groundreset", "guard", "handoff", "handover", "harvest", "heal", "hit", "host", "hurt", "join", "kill", "killgame", "kit", "lang", "leave", "light", "loadslot", "look", "mapsurvey", "menu", "nop", "own", "ownership", "passtime", "pickup", "presence", "quit", "revive", "save", "scare", "shoot", "skipboot", "sleep", "sleepsync", "sleepui", "snap", "spawn", "state", "stow", "struggleinfo", "takeraw", "throw", "touch", "tp", "tpanimal", "tpcarcass", "tpcontainer", "tpdoor", "tpfire", "tpfriend", "tpitem", "voiceprobe", "voicetone", "wait", "waitpeer", "waitworld", "wake", "wear", "whistle", "workabort", "worktest" };
+        /// <summary>Add a line "key: value" to the state dump (TLDCoop-state-&lt;pid&gt;.txt); get() is read when the dump is written.</summary>
+        internal static void AddState(string key, Func<string> get) { if (!string.IsNullOrEmpty(key) && get != null) _extraState.Add((key, get)); }
+        /// <summary>Why the local player cannot act right now (paused, a menu, down, dead ...), or null; "guard off" switches this check off.</summary>
+        internal static string GuardBlocked()
+        {
+            if (!_guard) return null;
+            try { var pm = GameManager.GetPlayerManagerComponent(); return pm == null ? "no player" : Blocked(pm); } catch (Exception e) { return "check failed: " + e.Message; }
+        }
 
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
         private readonly CoopMod _mod;
@@ -94,9 +124,9 @@ namespace TLDCoop
             t.Start();
         }
 
-        private static Res Ok(string detail = "") => new() { Ok = true, Detail = detail };
-        private static Res Fail(string reason) => new() { Ok = false, Detail = reason };
-        private static Res Later(float after, Func<Res> then) => new() { After = after, Then = then };
+        internal static Res Ok(string detail = "") => new() { Ok = true, Detail = detail };
+        internal static Res Fail(string reason) => new() { Ok = false, Detail = reason };
+        internal static Res Later(float after, Func<Res> then) => new() { After = after, Then = then };
 
         public void Update()
         {
@@ -116,6 +146,19 @@ namespace TLDCoop
         private static string RoleName(NetMode m) => m == NetMode.Host ? "host" : m == NetMode.Client ? "client" : "off";
         private string LatestPath(string role) => Path.Combine(_dir, $"TLDCoop-latest-{role}.txt");
         private string ProgressPath(int pid) => Path.Combine(_dir, $"TLDCoop-progress-{pid}.txt");
+
+        /// <summary>
+        /// A folder every game of this Windows user sees: two installs of the game (Steam and Epic) have different UserData
+        /// folders, so each game also writes its progress here and waitpeer reads both places.
+        /// </summary>
+        private static string SharedDir
+        {
+            get
+            {
+                try { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TLDCoop-test"); }
+                catch { return null; }
+            }
+        }
 
         /// <summary>UserData/TLDCoop-latest-&lt;role&gt;.txt names this process (pid, log file, version); rewritten when the role changes.</summary>
         private void WriteLatest(float now)
@@ -163,11 +206,24 @@ namespace TLDCoop
             if (p == _progressWritten) return;
             try
             {
+                var text = $"seq: {p}\nrole: {RoleName(_mod.Net.Mode)}\n";
                 var path = ProgressPath(_pid);
                 var tmp = path + ".tmp";
-                File.WriteAllText(tmp, $"seq: {p}\nrole: {RoleName(_mod.Net.Mode)}\n");
+                File.WriteAllText(tmp, text);
                 File.Copy(tmp, path, true); File.Delete(tmp);
                 _progressWritten = p;
+                try
+                {
+                    var shared = SharedDir;
+                    if (shared != null && CoopMod.AllowVersionMismatch) // test mode only (a game of the other install may wait for this one before it runs any command)
+                    {
+                        Directory.CreateDirectory(shared);
+                        var sp = Path.Combine(shared, $"TLDCoop-progress-{_pid}.txt");
+                        File.WriteAllText(sp + ".tmp", text);
+                        File.Copy(sp + ".tmp", sp, true); File.Delete(sp + ".tmp");
+                    }
+                }
+                catch { }
             }
             catch { }
         }
@@ -178,12 +234,14 @@ namespace TLDCoop
             // Every game writes its own TLDCoop-progress-<pid>.txt (seq and role). The TLDCoop-latest-<role>.txt files
             // cannot be used here: two games with the same role (both still "off") overwrite each other's entry.
             var list = new List<(int, string, long)>();
-            string[] files;
-            try { files = Directory.GetFiles(_dir, "TLDCoop-progress-*.txt"); } catch { return list; }
+            var files = new List<string>();
+            try { files.AddRange(Directory.GetFiles(_dir, "TLDCoop-progress-*.txt")); } catch { }
+            try { var shared = SharedDir; if (shared != null && Directory.Exists(shared)) files.AddRange(Directory.GetFiles(shared, "TLDCoop-progress-*.txt")); } catch { }
+            var seen = new HashSet<int>();
             foreach (var path in files)
             {
                 string name = Path.GetFileNameWithoutExtension(path);
-                if (!int.TryParse(name.Substring("TLDCoop-progress-".Length), out var pid) || pid == _pid) continue;
+                if (!int.TryParse(name.Substring("TLDCoop-progress-".Length), out var pid) || pid == _pid || !seen.Add(pid)) continue;
                 bool running = false;
                 try { using var pr = System.Diagnostics.Process.GetProcessById(pid); running = !pr.HasExited && pr.ProcessName.ToLowerInvariant().Contains("tld"); } catch { }
                 if (!running) continue;
@@ -340,6 +398,7 @@ namespace TLDCoop
                     HUDMessage.AddMessage($"TEST {c.Seq}: {c.Name} {string.Join(" ", a)}", 4f, false, true);
             }
             catch { }
+            if (_extra.TryGetValue(c.Name, out var extra)) return extra(a);
             switch (c.Name)
             {
                 case "nop": return Ok();
@@ -622,6 +681,23 @@ namespace TLDCoop
                 case "struggleinfo": return Ok(_mod.Animals.StruggleLine() + " last=[" + _mod.Animals.LastStruggle + "]");
                 case "harvest": return Harvest(a, me.position);
                 case "pickup": return Pickup(a, pm, me.position);
+                case "takeraw":
+                {
+                    // takeraw <prefab>: put the nearest loose one into the bag straight through Inventory.AddGear
+                    // (no pick-up interaction: the way a laid-out bedroll went, which the old hook did not see)
+                    if (a.Length < 1) return Fail("usage: takeraw <prefab>");
+                    GearItem best = null; float bestD = 5f;
+                    foreach (var g in UnityEngine.Object.FindObjectsOfType<GearItem>())
+                    {
+                        if (!Loose(g) || !string.Equals(ItemSync.PrefabName(g.gameObject), a[0], StringComparison.OrdinalIgnoreCase)) continue;
+                        float d = Vector3.Distance(g.transform.position, me.position);
+                        if (d < bestD) { bestD = d; best = g; }
+                    }
+                    if (best == null) return Fail($"no loose {a[0]} within 5 m");
+                    int seen0 = _mod.Items.TakesSeenByInventory;
+                    GameManager.GetInventoryComponent().AddGear(best, false);
+                    return Ok($"{a[0]} put in the bag ({F(bestD, "0.0")} m); seen by the inventory hook: {_mod.Items.TakesSeenByInventory - seen0}");
+                }
                 case "drop":
                 {
                     if (a.Length < 1) return Fail("usage: drop <prefab>");
@@ -815,6 +891,35 @@ namespace TLDCoop
                     return Later(ws + 2f, () => Ok($"clock +{F((GameManager.GetUniStorm().GetElapsedHours() - h0) * 60f, "0.0")} game min; busy={_mod.Work.Busy} left={F(_mod.Work.LeftSeconds, "0")} s"));
                 }
                 case "workabort": return _mod.Work.Abort() ? Ok("stopped waiting") : Fail("not waiting");
+                case "backupnow":
+                {
+                    _mod.Backup.Soon(0f);
+                    return Later(1.5f, () => { var sbb = new StringBuilder(); _mod.Backup.WriteState(sbb); return Ok(sbb.ToString().Trim()); });
+                }
+                case "animalcount":
+                {
+                    // animalcount: every animal here by kind, with how many have no spawn region
+                    var byKind = new Dictionary<string, int>(); int free = 0, all = 0;
+                    foreach (var ai in UnityEngine.Object.FindObjectsOfType<BaseAi>())
+                    {
+                        if (ai == null) continue;
+                        try
+                        {
+                            if (ai.GetAiMode() == AiMode.Dead) continue;
+                            all++;
+                            var n = ItemSync.PrefabName(ai.gameObject);
+                            int u = n.LastIndexOf('_'); if (u > 0 && int.TryParse(n.Substring(u + 1), out _)) n = n.Substring(0, u);
+                            bool noRegion = ai.GetSpawnRegionParent() == null;
+                            if (noRegion) free++;
+                            var key = n + (noRegion ? "(free)" : "");
+                            byKind[key] = byKind.TryGetValue(key, out var kc) ? kc + 1 : 1;
+                        }
+                        catch { }
+                    }
+                    var sbk = new StringBuilder();
+                    foreach (var kv in byKind) sbk.Append(kv.Key).Append('=').Append(kv.Value).Append(' ');
+                    return Ok($"alive={all} free={free} {sbk}");
+                }
                 case "lang":
                 {
                     // lang tr|en|auto: the mod's language for this run (not saved)
@@ -1559,7 +1664,7 @@ namespace TLDCoop
         }
 
         /// <summary>Wait (up to timeout) until cond is true, then finish(true); finish(false) when time runs out.</summary>
-        private static Res Until(float timeout, Func<bool> cond, Func<bool, Res> finish, float step = 0.25f)
+        internal static Res Until(float timeout, Func<bool> cond, Func<bool, Res> finish, float step = 0.25f)
         {
             float end = Time.realtimeSinceStartup + timeout;
             Func<Res> tick = null;
@@ -2317,6 +2422,12 @@ namespace TLDCoop
             try { _mod.Handover.WriteState(sb); } catch (Exception e) { Line("handover", "? " + e.Message); }
             try { _mod.Fire2.WriteState(sb); } catch (Exception e) { Line("ff", "? " + e.Message); }
             try { _mod.Work.WriteState(sb); } catch (Exception e) { Line("work", "? " + e.Message); }
+            try { _mod.Backup.WriteState(sb); } catch (Exception e) { Line("charbackup", "? " + e.Message); }
+            try { _mod.Held.WriteState(sb); } catch (Exception e) { Line("held", "? " + e.Message); }
+            try { Line("strays", $"removed={_mod.Animals.StraysRemoved} last={_mod.Animals.StrayLast}"); } catch { }
+            try { Line("engage", $"to_friend={_mod.Animals.EngageFriend} to_host={_mod.Animals.EngageHost} handovers={_mod.Animals.Handovers} fails={_mod.Animals.HandoverFails} last={_mod.Animals.EngageLast}"); } catch { }
+            foreach (var (k, g) in _extraState) { try { Line(k, g()); } catch (Exception e) { Line(k, "error " + e.Message); } }
+            try { Line("takes", $"seen_by_inventory={_mod.Items.TakesSeenByInventory} resent={_mod.Items.TakesResent}"); } catch { }
             try { CoopMenu.WriteState(sb); } catch (Exception e) { Line("menu", "? " + e.Message); }
             try { Line("lang", $"setting={L.Setting} english={L.En} game={L.GameLanguage}"); } catch (Exception e) { Line("lang", "? " + e.Message); }
             try { _mod.Map.WriteState(sb); } catch (Exception e) { Line("map", "? " + e.Message); }
