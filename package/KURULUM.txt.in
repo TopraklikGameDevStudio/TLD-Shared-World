@@ -4,9 +4,9 @@ TLD ORTAK DÜNYA (SHARED WORLD) - KURULUM (sürüm {V}, deneme sürümü)
 The Long Dark için co-op modu: arkadaşlarınla tek bir ortak dünyada oyna.
 Hinterland Studio ile bir bağlantısı yoktur. Oyunun yasal bir kopyası gerekir.
 Herkeste AYNI oyun sürüm numarası (örneğin 2.55) ve AYNI mod sürümü kurulu olmalıdır.
-Steam ve Epic oyuncuları birlikte oynayabilir. Epic'te en son sürüm 2.55'tir;
-Steam'dekiler Epic'teki arkadaşıyla oynamak için 2.55'e düşmelidir
-(modun sayfasında "Steam'i 2.55'e düşürmek" bölümü).
+Steam ve Epic oyuncuları birlikte oynayabilir. Epic'te en son sürüm 2.55'tir
+(Steam'de 2.61); Steam'dekiler Epic'teki arkadaşıyla oynamak için 2.55'e
+düşmelidir (modun sayfasında "Steam'i 2.55'e düşürmek" bölümü).
 Denemeden önce kayıtlarını yedekle:
   C:\Users\<adın>\AppData\Local\Hinterland\TheLongDark
 English: see INSTALL.txt
@@ -59,10 +59,12 @@ SUNUCUYU AÇAN (dünyanın sahibi):
  - Aynı menüde adresin görünür: "İNTERNET: ..." (başka evdeki arkadaş için)
    ya da "EV AĞI: ..." (aynı evdeki arkadaş için). Seçince kopyalanır;
    mesajla arkadaşına gönder.
+ - Şifre (isteğe bağlı): ORTAK OYUN > AYARLAR > BAĞLANTI > SUNUCU ŞİFRESİ.
 
 KATILAN:
  - Arkadaşının gönderdiği adresi kopyala (Ctrl+C).
  - Ana menü > ORTAK OYUN > "KATIL (PANODAKİ): adres" (ya da ADRESİ YAZ).
+   Sunucu şifreliyse menü şifreyi sorar.
  - "ORTAK DÜNYA HAZIR" yazısını bekle, Hayatta Kalma > Yükle'yi aç.
    ORTAK DUNYA kaydı kendiliğinden açılır.
 
@@ -74,17 +76,22 @@ KATILAN:
 
 4) TUŞLAR
 ---------
- Esc > ORTAK OYUN   sunucu aç, katıl, adres kopyala, ayrıl, geri bildirim
+ Esc > ORTAK OYUN   sunucu aç, katıl, ayarlar, oyuncular, adres, ayrıl,
+                    geri bildirim
  F9 / F10 / F11     kısayol: sunucu aç / katıl / ayrıl
  F6   durum, adresin ve tuş listesi
  F3   yerdeki arkadaşını kaldır (5 sn basılı) / yerdeyken vazgeç (3 sn)
- F8   tek başına uyurken kalk; uzun işi beklemeden bitir
- T    bas-konuş     B  ıslık     V  elindekini (ya da envanterde seçiliyi) ver
- (B ya da V oyunda başka işe ayarlıysa mod boş bir tuşa geçer ve söyler)
+ F8   tek başına uyurken kalk
+ T    bas-konuş (oyunun T'yi tren için kullandığı 2.60+ sürümlerde U)
+ B    ıslık          G  el salla
+ V    elindekini (ya da envanterde seçiliyi) ver
+ (T, B, V ya da G oyunda başka işe ayarlıysa mod boş bir tuşa geçer ve
+  dünyaya girince gösterir)
 
-Ayarlar: oyun klasöründe UserData\MelonPreferences.cfg, [TLDCoop] başlığı.
-Örnek: DostAtesi = false (dost ateşi kapalı), IsSuresi = false (uzun işler
-beklemesin), SesliKonusma = false, Dil = en (mod İngilizce).
+Ayarlar: çoğu oyunda, ORTAK OYUN > AYARLAR (anında kaydedilir). Hepsi:
+oyun klasöründe UserData\MelonPreferences.cfg, [TLDCoop] başlığı.
+Örnek: DostAtesi = false (dost ateşi kapalı), SesliKonusma = false,
+Dil = en (mod İngilizce).
 
 
 5) SIK SORUNLAR
@@ -102,6 +109,8 @@ beklemesin), SesliKonusma = false, Dil = en (mod İngilizce).
  - Epic'te oyun açılış ekranında uzun süre bekliyor: Epic arkada "bulut
    eşitleme çakışması" penceresi açmış olabilir. Epic Games Launcher'ı öne
    getir; yeni olan yerel kaydını korumak için "BULUTA YÜKLE"yi seç.
+ - Oyun güncellendikten sonraki ilk açılış birkaç dakika sürer: MelonLoader
+   dosyalarını yeni oyun sürümü için yeniden hazırlar. Bitmesini bekle.
  - Steam'i 2.55'e düşürdükten sonra "Error Generating Interop Assemblies":
    <oyun klasörü>\MelonLoader\Dependencies\Il2CppAssemblyGenerator\Cpp2IL\cpp2il_out
    klasörünü sil, oyunu yeniden aç.
@@ -111,8 +120,9 @@ beklemesin), SesliKonusma = false, Dil = en (mod İngilizce).
 
 6) BİLİNEN EKSİKLER
 -------------------
- - İki ayrı evden internet üzerinden ilk oturumlar yapıldı; hâlâ deneme
-   sürümüdür.
+ - Deneme sürümü. 0.15.0 büyük bir güncelleme (yaptığın neredeyse her şey
+   artık paylaşılıyor). Uzun iki oyunlu testlerden geçti ama iki ayrı evden
+   henüz oynanmadı; bozulan bir şey olursa lütfen bize yaz.
  - Ölüm: yere yığılan arkadaşın 10 dakika içinde kaldırmazsa ölürsün;
    eşyaların düştüğün yerde kalır, eşyasız devam edersin. Ayakta kimse
    kalmazsa (herkes yerdeyse) 30 saniye sonra oyun biter ve ortak dünya
@@ -120,22 +130,29 @@ beklemesin), SesliKonusma = false, Dil = en (mod İngilizce).
  - Yerdeki eşyalar (çubuk gibi) bir bölgeye ya da binaya girince sunucunun
    oyunuyla aynı yapılır; son 30 saniyede bıraktığın eşya korunur.
  - 2 kişiyle denendi; 3-4 kişi henüz denenmedi (sunucu 4 kişi alır).
- - Şifre yok: sunucu açıkken adresini bilen ve modu kurmuş herkes
-   katılabilir. Adresi sadece arkadaşlarınla paylaş, işin bitince kapat.
+ - Sunucu şifresi isteğe bağlı ve basit: şifre yoksa adresini bilen ve modu
+   kurmuş herkes katılabilir. Şifre MelonPreferences.cfg'de açık yazılı
+   durur. Çıkarılan oyuncu 2 dakika sonra tekrar katılabilir.
  - İnternetten oynamak için UPnP, port yönlendirme ya da VPN gerekir.
- - Oyun ya da mod sürümleri farklıysa bağlantı reddedilir; oyun
-   güncellemesi, yeni mod sürümü çıkana kadar modu bozabilir.
+ - Oyun ya da mod sürümleri farklıysa bağlantı reddedilir (Steam 2.61 ile
+   Epic 2.55 birlikte oynayamaz); oyun güncellemesi, yeni mod sürümü çıkana
+   kadar modu bozabilir. Mod her açılışta senin oyun sürümünde güvenli
+   olmayan bağlantıları atlar (günlükteki "Hook guard" satırı listeler).
  - Sadece Hayatta Kalma modu; hikâye modu desteklenmez, meydan okumalar
    ve Tales denenmedi.
  - Dünya sunucuyu açanın kaydında durur; o yokken ortak dünyada oynanmaz.
- - Uzun işler gerçek zamanla sürer (2 saatlik iş yaklaşık 10 dakika):
-   ilerleme çubuğu o kadar uzar.
+ - Bir işin süresi (okuma, yapma, parçalama, balık) iş bitince herkesin
+   saatini birlikte ilerletir; kimse beklemez.
  - Arkadaşın modun kendi modeliyle görünür; kıyafetler tür ve renge göre,
-   hareketler basit.
+   hareketler modun kendisinin.
  - Sesli konuşma Windows'un varsayılan mikrofon ve hoparlörünü kullanır,
    yankı/gürültü süzgeci yok.
  - Adres kutusunda Ctrl+V denenmedi (KATIL (PANODAKİ) aynı işi görür).
- - Oyun içinde ayar ekranı yok; mod sadece Türkçe ve İngilizce.
+ - Bazı oyun sesleri yalnızca kendi karakterin için yapılmış: arkadaşının
+   atışı, çığlığı ya da ayak sesi senden geliyormuş gibi duyulabilir. O tür
+   sesi ORTAK OYUN > AYARLAR'dan kapat ve bize bildir.
+ - Diğer küçük eksikler modun sayfasında yazılı.
+ - Mod sadece Türkçe ve İngilizce.
 
 
 7) GERİ BİLDİRİM VE DESTEK

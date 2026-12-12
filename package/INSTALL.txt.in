@@ -4,9 +4,9 @@ TLD SHARED WORLD (ORTAK DÜNYA) - INSTALLING (version {V}, beta)
 A co-op mod for The Long Dark: play with friends in one shared world.
 Not made or endorsed by Hinterland Studio. You need your own copy of the game.
 Everyone needs the SAME game version number (e.g. 2.55) and the SAME mod version.
-Steam and Epic players can play together. Epic's latest version is 2.55;
-Steam players who want to play with an Epic friend roll back to 2.55
-(see "Rolling Steam back to 2.55" on the mod's page).
+Steam and Epic players can play together. Epic's latest version is 2.55
+(Steam is at 2.61); Steam players who want to play with an Epic friend roll
+back to 2.55 (see "Rolling Steam back to 2.55" on the mod's page).
 Back up your saves before you try it:
   C:\Users\<you>\AppData\Local\Hinterland\TheLongDark
 Türkçe: KURULUM.txt
@@ -60,10 +60,12 @@ HOST (the world's owner):
  - The same menu shows your address: "INTERNET: ..." (for a friend in
    another home) or "HOME NETWORK: ..." (same home). Choosing it copies it;
    send it to your friend.
+ - Password (optional): CO-OP > SETTINGS > CONNECTION > SERVER PASSWORD.
 
 JOINING FRIEND:
  - Copy the address your friend sent (Ctrl+C).
  - Main menu > CO-OP > "JOIN (COPIED): address" (or TYPE ADDRESS).
+   If the server has a password, the menu asks for it.
  - Wait for "SHARED WORLD READY", then open Survival > Load.
    The ORTAK DUNYA save opens by itself.
 
@@ -75,18 +77,21 @@ VPN on both PCs (Radmin VPN, Tailscale, Hamachi) and use its address.
 
 4) KEYS
 -------
- Esc > CO-OP     host, join, copy your address, leave, feedback
+ Esc > CO-OP     host, join, settings, players, your address, leave, feedback
  F9 / F10 / F11  shortcuts: host / join / leave
  F6   status, your address and the key list
  F3   revive a downed friend (hold 5 s) / give up while down (hold 3 s)
- F8   get up while the others are not asleep yet; finish a long job now
- T    push to talk     B  whistle     V  give what is in your hands
-      (or the item selected in the inventory)
- (if the game already uses B or V, the mod picks a free key and tells you)
+ F8   get up while the others are not asleep yet
+ T    push to talk (U on game 2.60+, where T is the train's key)
+ B    whistle          G  wave
+ V    give what is in your hands (or the item selected in the inventory)
+ (if the game already uses T, B, V or G, the mod picks a free key and
+  shows it when you enter the world)
 
-Settings: UserData\MelonPreferences.cfg in the game folder, under [TLDCoop].
-For example: DostAtesi = false (no friendly fire), IsSuresi = false (long
-jobs do not wait), SesliKonusma = false (no voice), Dil = tr (Turkish).
+Settings: most of them in the game, CO-OP > SETTINGS (saved at once).
+All of them: UserData\MelonPreferences.cfg in the game folder, under
+[TLDCoop]. For example: DostAtesi = false (no friendly fire), SesliKonusma
+= false (no voice), Dil = tr (Turkish).
 
 
 5) COMMON PROBLEMS
@@ -103,6 +108,8 @@ jobs do not wait), SesliKonusma = false (no voice), Dil = tr (Turkish).
  - On Epic the game sits on its loading screen: Epic may have opened a
    "cloud save conflict" window behind it. Bring the Epic Games Launcher to
    the front; to keep your newer local save choose "UPLOAD TO CLOUD".
+ - The first start after a game update takes a few minutes: MelonLoader
+   rebuilds its files for the new game version. Let it finish.
  - "Error Generating Interop Assemblies" after rolling Steam back to 2.55:
    delete <game folder>\MelonLoader\Dependencies\Il2CppAssemblyGenerator\Cpp2IL\cpp2il_out
    and start the game again.
@@ -112,8 +119,9 @@ jobs do not wait), SesliKonusma = false (no voice), Dil = tr (Turkish).
 
 6) KNOWN ISSUES
 ---------------
- - First sessions between two homes over the internet are done; it is
-   still a beta.
+ - Beta. 0.15.0 is a large update (almost everything you do is now
+   shared). It went through long two-game tests but has not yet been
+   played between two homes; please tell us what breaks.
  - Death: if no friend lifts you within 10 minutes you die; your gear stays
    where you fell and you carry on without it. If nobody is left standing
    (everyone is down), the game ends after 30 seconds and the shared world
@@ -121,22 +129,29 @@ jobs do not wait), SesliKonusma = false (no voice), Dil = tr (Turkish).
  - Ground items (sticks and the like) follow the host's game when you enter
    a region or building; something you dropped in the last 30 seconds is kept.
  - Tested with 2 players; 3-4 players not tried yet (the server takes 4).
- - No password: while your server is open, anyone with your address and the
-   mod can join. Share it only with friends and stop the server afterwards.
+ - The server password is optional and simple: without one, anyone with
+   your address and the mod can join. It is stored in plain text in
+   MelonPreferences.cfg. A removed player can join again after 2 minutes.
  - Playing over the internet needs UPnP, port forwarding or a VPN.
- - Different game or mod versions are refused; a game update can break the
-   mod until a new version is out.
+ - Different game or mod versions are refused (Steam 2.61 and Epic 2.55
+   cannot play together); a game update can break the mod until a new
+   version is out. At every start the mod skips any hook that would be
+   unsafe on your game build (the log's "Hook guard" line lists them).
  - Survival mode only; no story mode; challenges and Tales not tested.
  - The world lives in the host's save; without the host there is no
    shared world to play in.
- - Long jobs take real time (a 2-hour job is about 10 minutes): the
-   progress bar lasts that long.
+ - A job's time (reading, crafting, breaking down, fishing) moves
+   everybody's clock on together when the job ends; nobody waits.
  - Your friend is drawn with the mod's own model; clothes by kind and
-   colour, simple animations.
+   colour, the mod's own movements.
  - Voice uses Windows' default microphone and speakers, no echo or noise
    filtering.
  - Ctrl+V in the address box is untested (JOIN (COPIED) does the same job).
- - No in-game settings screen; the mod is in English and Turkish only.
+ - Some game sounds are made for your own character only: a friend's
+   shot, cry or steps may sound as if they came from you. Turn that kind
+   of sound off in CO-OP > SETTINGS and tell us.
+ - More small known issues are listed on the mod's page.
+ - The mod is in English and Turkish only.
 
 
 7) FEEDBACK AND SUPPORT
