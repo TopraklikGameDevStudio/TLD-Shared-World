@@ -173,7 +173,8 @@ This is a beta made by a small studio. These are the things we know about:
 
 - **Beta.** The first sessions between two homes over the internet were played with 0.14. 0.15.0 is a large
   update (almost everything you do is now shared); it went through long two-game test runs, but not yet between
-  two homes. Please tell us what breaks.
+  two homes. 0.15.1 fixes boiled water and melted snow that could not be taken from a pot or a can while playing
+  together (reported by a player). Please tell us what breaks.
 - **Death.** If nobody lifts you within the downed time (10 minutes) you die for real: your gear stays where you
   fell and you carry on without it. If nobody is left standing (everyone is down), the game ends after 30 seconds
   and the game's own death runs: the shared world's save is deleted, as in single player.

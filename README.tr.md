@@ -169,7 +169,8 @@ Bu, küçük bir stüdyonun hazırladığı bir deneme sürümü. Bildiğimiz ek
 
 - **Deneme sürümü.** İki ayrı evden internet üzerinden ilk oturumlar 0.14 ile oynandı. 0.15.0 büyük bir
   güncelleme (yaptığın neredeyse her şey artık paylaşılıyor); uzun iki oyunlu testlerden geçti ama iki ayrı evden
-  henüz oynanmadı. Bozulan bir şey olursa lütfen bize yaz.
+  henüz oynanmadı. 0.15.1, birlikte oynarken kaynatılan suyun ve eritilen karın tencereden ya da teneke kutudan
+  alınamaması hatasını düzeltir (bir oyuncu bildirdi). Bozulan bir şey olursa lütfen bize yaz.
 - **Ölüm.** Yere yığıldığında süre içinde (10 dakika) kimse kaldırmazsa gerçekten ölürsün: eşyaların
   düştüğün yerde kalır, eşyasız devam edersin. Ayakta kimse kalmazsa (herkes yerdeyse) 30 saniye sonra oyun
   biter ve oyunun kendi ölümü çalışır: ortak dünyanın kaydı tek kişilik oyundaki gibi silinir.
