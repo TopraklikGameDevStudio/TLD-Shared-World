@@ -121,7 +121,9 @@ All of them: UserData\MelonPreferences.cfg in the game folder, under
 ---------------
  - Beta. 0.15.0 is a large update (almost everything you do is now
    shared). It went through long two-game tests but has not yet been
-   played between two homes; please tell us what breaks.
+   played between two homes; please tell us what breaks. 0.15.1 fixes
+   boiled water and melted snow that could not be taken from a pot or a
+   can while playing together.
  - Death: if no friend lifts you within 10 minutes you die; your gear stays
    where you fell and you carry on without it. If nobody is left standing
    (everyone is down), the game ends after 30 seconds and the shared world

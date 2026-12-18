@@ -122,7 +122,9 @@ Dil = en (mod İngilizce).
 -------------------
  - Deneme sürümü. 0.15.0 büyük bir güncelleme (yaptığın neredeyse her şey
    artık paylaşılıyor). Uzun iki oyunlu testlerden geçti ama iki ayrı evden
-   henüz oynanmadı; bozulan bir şey olursa lütfen bize yaz.
+   henüz oynanmadı; bozulan bir şey olursa lütfen bize yaz. 0.15.1, birlikte
+   oynarken kaynatılan suyun ve eritilen karın tencereden ya da teneke
+   kutudan alınamaması hatasını düzeltir.
  - Ölüm: yere yığılan arkadaşın 10 dakika içinde kaldırmazsa ölürsün;
    eşyaların düştüğün yerde kalır, eşyasız devam edersin. Ayakta kimse
    kalmazsa (herkes yerdeyse) 30 saniye sonra oyun biter ve ortak dünya
