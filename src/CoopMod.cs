@@ -14,7 +14,7 @@ namespace TLDCoop
 {
     public sealed partial class CoopMod : MelonMod
     {
-        public const string ModVersion = "0.15.0";
+        public const string ModVersion = "0.15.1";
         internal static bool AllowVersionMismatch => Instance?._allowMismatch?.Value ?? false;
 
         internal static CoopMod Instance;

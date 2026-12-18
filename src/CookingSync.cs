@@ -552,6 +552,9 @@ namespace TLDCoop
                 if (cur.Dummy && !cur.Attached) { t.Last = cur; t.Has = true; continue; } // see PotSnap.Interesting
                 float since = Math.Max(QuietSince(cur.Pos, now), t.Has ? QuietSince(t.Last.Pos, now) : -1f);
                 bool mine = LocalActed(kv.Key, cur.PlaceKey ?? (t.Has ? t.Last.PlaceKey : null), now, since);
+                // (0.15.1) emptied by this player's own take a moment ago: told even if a friend's change on the next cooking
+                // place of the same stove is settling (its quiet zone covers this pot too); else the friend keeps the water
+                if (!mine && t.Has && cur.Kind == 0 && t.Last.Kind != 0 && TookHereLately(t, cur, now)) mine = true;
                 if (!t.Has)
                 {
                     // a pot that was not here a moment ago: this player just put it down (else a friend's, being settled)
@@ -840,6 +843,7 @@ namespace TLDCoop
             public bool HasItem => (Flags & PotFlagItem) != 0;
             public int Kind => HasItem ? 1 : Snow > 0 ? 2 : Water > 0 ? 3 : 0;
             public bool Sounded;
+            public bool Retry, Deferred; // (0.15.1) the verify is the real second try (stand-in pot) / was put off once already
 
             public static PotOp Read(NetDataReader r, string scene, byte sender, byte why, uint rev, byte flags, byte target)
             {
@@ -928,7 +932,7 @@ namespace TLDCoop
                 if (pot == null && verify) { try { gpp.MaybeInstantiateDummyCookingPot(); } catch { } pot = PotAt(gpp); }
                 if (pot == null)
                 {
-                    if (!verify) { LaterVerify(op, now); return; }
+                    if (!verify) { op.Retry = true; LaterVerify(op, now); return; }
                     // A copy lying there without cooking could be picked up here as a second meal: it goes. The pot's next
                     // change (or the authority's snapshot when somebody arrives) tries again.
                     CookApplyFailed++;
@@ -1028,11 +1032,30 @@ namespace TLDCoop
                 if (op.Scene != CoopMod.CurrentScene()) continue;
                 // a newer change of the same pot has been applied meanwhile: that one has its own check
                 if (_potRev.TryGetValue(op.Key, out var k) && k.Rev > op.Rev) continue;
+                // (0.15.1) this player used that pot since the friend's change was applied (took the water a moment after
+                // the friend put it in, say): the check would put the old content back. Put off once: by then this player's own
+                // change has been sent (and the revision check above drops the check); if they only looked, it runs.
+                if (!op.Retry && !op.Deferred && LocalUsedSince(op, at - 0.7f)) { op.Deferred = true; _potVerify.Add((op, now + 0.6f)); continue; }
                 bool was = Applying; Applying = true;
                 try { ApplyPot(op, true); }
                 catch (Exception e) { CoopMod.Log("Cooking: check of an applied pot: " + e.Message); }
                 finally { Applying = was; }
             }
+        }
+
+        private bool TookHereLately(PotTrack t, in PotSnap cur, float now)
+        {
+            if (_lastLocalTake.Key == null || now - _lastLocalTake.At > MarkLife) return false;
+            string key = cur.PlaceKey ?? t.Last.PlaceKey ?? ClaimKeyOf(t.Pot);
+            return key == _lastLocalTake.Key;
+        }
+
+        private bool LocalUsedSince(PotOp op, float since)
+        {
+            string key = op.PlaceKey ?? op.Key;
+            if (_lastLocalTake.Key == key && _lastLocalTake.At > since) return true;
+            if (!string.IsNullOrEmpty(op.PlaceKey) && _placeMark.TryGetValue(op.PlaceKey, out var at) && at > since) return true;
+            return false;
         }
 
         private CookingPotItem FindPot(PotOp op, GearPlacePoint gpp, out bool inBag)
@@ -1681,7 +1704,7 @@ namespace TLDCoop
         {
             TestHarness.Register("cook", a =>
             {
-                const string usage = "usage: cook list [dist=15] | cook put <prefab|snow|water> [slot] [dist=8] [liters=0.5] | cook take [slot] [dist=8] | cook claim <slot> [seconds=10] [dist=8] | cook selftest";
+                const string usage = "usage: cook list [dist=15] | cook put <prefab|snow|water> [slot] [dist=8] [liters=0.5] | cook take [slot] [dist=8] | cook takeui [slot] [dist=8] | cook claim <slot> [seconds=10] [dist=8] | cook selftest";
                 if (a.Length < 1) return TestHarness.Fail(usage);
                 string sub = a[0].ToLowerInvariant();
                 if (sub == "selftest") return CookSelfTest();
@@ -1693,7 +1716,7 @@ namespace TLDCoop
                     float d = a.Length > 1 && TryNum(a[1], out var dv) ? dv : 15f;
                     return TestHarness.Ok(CookSummary(d, true));
                 }
-                if (sub != "put" && sub != "take" && sub != "claim") return TestHarness.Fail(usage);
+                if (sub != "put" && sub != "take" && sub != "takeui" && sub != "claim") return TestHarness.Fail(usage);
                 string blocked = TestHarness.GuardBlocked();
                 if (blocked != null) return TestHarness.Fail(blocked);
                 try { return CookCmd(sub, a, pt.position); }
@@ -1764,6 +1787,8 @@ namespace TLDCoop
                 if (p == null) return TestHarness.Fail($"{fname} has no cooking place {slot} (it has {places.Count})");
                 return ClaimAndThen(p, fname, secs, () => TestHarness.Ok($"{fname}[{slot}] claimed for {N(secs, "0")} s as {p.Key} ({(NobodyElseHere(CoopMod.CurrentScene()) ? "nobody else here" : "host said yes")})"));
             }
+
+            if (sub == "takeui") return TakeUi(places, slot, fname, dist, pm);
 
             if (sub == "take")
             {
@@ -1879,6 +1904,44 @@ namespace TLDCoop
                     return cooks ? TestHarness.Ok(tail) : TestHarness.Fail("not cooking: " + tail);
                 });
             }
+        }
+
+        /// <summary>
+        /// Test (0.15.1): take what is in a pot the way a player does: the look-at-it view (StartInspectMode), then its
+        /// "take" (PlayerManager.OnPickupFromCookingPotInspection, which calls PickUpCookedItem, which calls PickUpWater /
+        /// PickUpSnow for water and snow). Goes through every hook a real take meets, claims included (no test claim).
+        /// </summary>
+        private TestHarness.Res TakeUi(List<PlaceInfo> places, int slot, string fname, float dist, PlayerManager pm)
+        {
+            PlaceInfo p = null;
+            foreach (var c in places)
+            {
+                if (slot >= 0 && c.Index != slot) continue;
+                var cp = PotAt(c.Gpp);
+                if (cp != null && SnapOf(cp, GearOfPot(cp)).Kind != 0) { p = c; break; }
+            }
+            if (p == null) return TestHarness.Fail($"nothing to take on {fname}{(slot >= 0 ? "[" + slot + "]" : "")}");
+            var pot = PotAt(p.Gpp);
+            string had = PotText(pot);
+            long w0 = 0; try { var inv = GameManager.GetInventoryComponent(); w0 = inv.GetPotableWaterSupply().m_WaterSupply.m_VolumeInLiters.m_Units + inv.GetNonPotableWaterSupply().m_WaterSupply.m_VolumeInLiters.m_Units; } catch { }
+            try { pot.StartInspectMode(); } catch (Exception e) { return TestHarness.Fail("look-at-it view: " + e.Message); }
+            return TestHarness.Later(1.5f, () =>
+            {
+                bool inspecting = false; try { inspecting = pm.IsInspectModeActive(); } catch { }
+                if (!inspecting) return TestHarness.Fail($"the look-at-it view did not open for {had} (claim: {_myKey}/{_myState})");
+                try { pm.OnPickupFromCookingPotInspection(); } catch (Exception e) { return TestHarness.Fail("take: " + e.Message); }
+                // the view's own button closes the view after its callback; here by hand
+                try { if (pm.IsInspectModeActive()) pm.ExitInspectGearMode(false); } catch (Exception e) { CoopMod.Log("cook takeui: closing the view: " + e.Message); }
+                return TestHarness.Later(3f, () =>
+                {
+                    var now2 = PotAt(p.Gpp);
+                    string have = PotText(now2);
+                    long w1 = 0; try { var inv = GameManager.GetInventoryComponent(); w1 = inv.GetPotableWaterSupply().m_WaterSupply.m_VolumeInLiters.m_Units + inv.GetNonPotableWaterSupply().m_WaterSupply.m_VolumeInLiters.m_Units; } catch { }
+                    bool still = false; try { still = pm.IsInspectModeActive(); } catch { }
+                    string tail = $"{fname}[{p.Index}] dist={N(dist, "0.0")} was: {had} -> now: {have}; bag water units {w0} -> {w1}{(still ? " (the view is still open)" : "")}";
+                    return have != had ? TestHarness.Ok("took through the look-at-it view: " + tail) : TestHarness.Fail("took through the look-at-it view but nothing changed: " + tail);
+                });
+            });
         }
 
         private TestHarness.Res CharcoalCmd(string[] a, Vector3 from, string usage)
@@ -2052,23 +2115,42 @@ namespace TLDCoop
         // as this player's take (it marked the pot as touched here and made a friend's take a moment later log "DUPLICATE?").
         private static bool _takeRefused;
 
-        // As above; and a friend may have taken the food while this player's take screen was open: then there is nothing
+        // As above; and a friend may have taken the content while this player's take screen was open: then there is nothing
         // left to take (the game would look at a food item that no longer exists).
+        // (0.15.1) PickUpCookedItem is also the game's way of taking WATER and SNOW: the look-at-it view's "take"
+        // (PlayerManager.OnPickupFromCookingPotInspection) calls it, and it calls PickUpWater / PickUpSnow itself. A pot of
+        // water has no food item, so 0.15.0's "no food = nothing left" refused every take of water in a shared game.
         public static bool TakeFoodPrefix(CookingPotItem __instance)
         {
             _takeRefused = false;
             try
             {
                 if (!On()) return true;
-                if (__instance.m_GearItemBeingCooked == null) { _takeRefused = true; return false; }
+                if (NothingToTake(__instance)) { _takeRefused = true; return false; }
             }
             catch { return true; }
             return TakePrefix(__instance);
         }
 
-        // Eating / drinking straight from the pot in the look-at-it view: as a take.
+        private static bool NothingToTake(CookingPotItem pot)
+        {
+            if (pot.m_GearItemBeingCooked != null) return false;
+            long water, snow;
+            try { water = pot.m_LitersWaterBeingBoiled.m_Units; snow = pot.m_LitersSnowBeingMelted.m_Units; }
+            catch { return false; } // cannot tell: the game decides
+            return water <= 0 && snow <= 0;
+        }
+
+        // Eating / drinking straight from the pot in the look-at-it view: as a take. (0.15.1) While it still cooks on a
+        // burning fire the same button only waits for it (the game passes time and takes nothing): not a take then.
         public static bool SpecialPrefix(CookingPotItem __instance, ref bool __result)
         {
+            try
+            {
+                if (On() && __instance.m_CookingState == CookingPotItem.CookingState.Cooking && __instance.AttachedFireIsBurning())
+                { _takeRefused = true; return true; } // runs the game's wait; the postfix notes no take
+            }
+            catch { }
             if (TakePrefix(__instance)) return true;
             __result = false;
             return false;
